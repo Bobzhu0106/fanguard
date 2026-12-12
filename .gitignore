@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+
+# 构建产物
+build/
+*.dmg
+
+# 编译出的二进制（源码在仓库里，构建时生成）
+/fanctl
+/probe/scsiprobe
+/probe/scsiprobe2
+
+# 生成的图标中间产物
+/icon/AppIcon.iconset/

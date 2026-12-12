@@ -1,0 +1,83 @@
+FanGuard 1.2.0 安装说明
+════════════════════════════════════════
+
+系统要求
+- Apple Silicon Mac（M1 / M2 / M3 / M4 …）
+- macOS 13 或更高（在 macOS 27 上测试通过）
+
+安装步骤
+1. 把左边的 FanGuard.app 拖到右边的 Applications 文件夹。
+2. 首次打开会提示"无法验证开发者"或"Apple 无法检查其是否包含恶意软件"。
+   这是正常的：FanGuard 是本地构建、ad-hoc 签名，没有经过 Apple 公证（notarization），
+   作者没有购买 Apple 开发者认证。解决办法任选其一：
+
+   a) 在 Finder 里右键点 FanGuard.app → 打开 → 再点"打开"；
+   b) 系统设置 → 隐私与安全性 → 向下滚到底部 → 点"仍要打开"；
+   c) 终端执行：
+        xattr -dr com.apple.quarantine /Applications/FanGuard.app
+
+3. 打开后会自动显示 5 页新手教程，跟着看完即可。
+
+第一次调速（必须）
+- 会弹一次管理员密码，用于安装"风扇助手"（系统守护进程 LaunchDaemon）。
+- 这是 macOS 的硬性要求：修改 SMC 风扇转速必须由 root 完成，
+  任何同类软件（包括 Macs Fan Control）都需要这一步。
+- 装完之后，拖滑块、切模式都不再询问密码。
+
+功能概览
+- 菜单栏：小风扇图标 + 实时转速
+- 点开面板：滑块调速 / 静音·自动·游戏 三个模式 / 温度折叠
+- 设置（面板右上角 ⚙）：
+    · 开机自启
+    · 监控的外接硬盘增删（推出自动消失，接入自动出现）
+    · 重新观看教程
+    · 卸载 FanGuard
+
+卸载
+- 推荐：设置 → 卸载 FanGuard…（会先把风扇恢复自动，再清理所有组件与 App 本身）
+- 手动方式（如果装过风扇助手）：
+    sudo launchctl bootout system/com.local.diskguard.fan
+    sudo rm -f /Library/LaunchDaemons/com.local.diskguard.fan.plist \
+               /Library/PrivilegedHelperTools/diskgard-fanctl \
+               /Library/PrivilegedHelperTools/diskgard-fan-daemon.sh
+    rm -f /tmp/diskgard-fan.conf /tmp/diskgard-fan.alive
+    rm -rf /Applications/FanGuard.app
+
+安全与免责
+- 软件完全本地运行，不联网、不上传任何数据。
+- 读写范围仅限：SMC 风扇键（F0Md / F0Tg）、CPU/GPU 温度键、diskutil 的硬盘信息。
+- 修改风扇属于超出 Apple 官方支持范围的操作，请自行评估风险。
+- 作者不对设备损坏、数据丢失或保修问题负责。可在设置里随时卸载并恢复自动。
+
+已知限制
+- 外接硬盘盒（如 ORICO TCM2-G20）的风扇是硬件自动温控，没有主机通道，无法软件调速。
+- 部分外接硬盘不提供 SMART 温度，会显示 "--"。
+- 风扇本体转速变化有 1–3 秒物理延迟，属正常现象。
+
+分享
+- 可自由转发本 DMG；无需付费或授权。
+
+────────────────────────────────────────
+如果「安装风扇助手」失败
+────────────────────────────────────────
+1. 确认 FanGuard.app 已经拖进 Applications，不要直接从 DMG 里运行。
+2. 双击本 DMG 里的「手动安装风扇助手.command」，输入密码；
+   它会把完整日志打印在终端里，把那段日志发给开发者即可定位。
+3. 或者打开终端手动执行：
+     sudo bash "/Applications/FanGuard.app/Contents/Resources/install-fan-helper.sh"
+     cat /tmp/diskgard-install.log
+
+常见原因：
+- 以前装过旧版助手，旧服务没卸载干净 → 脚本会自动 bootout/重试；
+- 系统安全软件拦截了 LaunchDaemon；
+- 从只读的 DMG 直接运行（建议先拖进 Applications）。
+
+────────────────────────────────────────
+关于 macOS 27 的 launchd 限制
+────────────────────────────────────────
+自 macOS 27 起，launchd 不再加载带 com.apple.quarantine 属性的 plist，
+表现就是：Bootstrap failed: 5: Input/output error。
+
+从网上下载的 DMG 会让里面的文件带上隔离属性，旧版安装脚本会因此失败。
+新版安装脚本会在注册服务前自动清除隔离属性，所以请使用本 DMG 中的最新版本。
+如果仍失败，双击「手动安装风扇助手.command」，日志里会显示 quarantine cleared 或具体原因。
