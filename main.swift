@@ -130,6 +130,65 @@ func readMacTemps() -> MacTemps? {
     return t
 }
 
+
+// MARK: - 传感器（CPU 各核 / GPU / 内存）
+
+struct SensorReading {
+    let key: String
+    let name: String
+    let group: String
+    let value: Double
+}
+
+struct SensorSnapshot {
+    var readings: [SensorReading] = []
+
+    private func maxValue(prefix: String) -> Double? {
+        readings.filter { $0.key.hasPrefix(prefix) }.map { $0.value }.max()
+    }
+    var pMax: Double? { maxValue(prefix: "Tp") }
+    var eMax: Double? { maxValue(prefix: "Te") }
+    var gpuMax: Double? { maxValue(prefix: "Tg") }
+    var memMax: Double? { maxValue(prefix: "Tm") }
+}
+
+let sensorNames: [String: String] = [
+    "Tp01": "P-core 1", "Tp05": "P-core 2", "Tp09": "P-core 3", "Tp0D": "P-core 4",
+    "Tp0V": "P-core 5", "Tp0Y": "P-core 6", "Tp0b": "P-core 7", "Tp0e": "P-core 8",
+    "Te05": "E-core 1", "Te0S": "E-core 2", "Te09": "E-core 3", "Te0H": "E-core 4",
+    "Tg1U": "GPU 1", "Tg1k": "GPU 2", "Tg0K": "GPU 3", "Tg0L": "GPU 4",
+    "Tg0d": "GPU 5", "Tg0e": "GPU 6", "Tg0j": "GPU 7", "Tg0k": "GPU 8",
+    "Tm0p": "Memory 1", "Tm1p": "Memory 2", "Tm2p": "Memory 3",
+]
+
+func sensorGroup(_ key: String) -> String {
+    if key.hasPrefix("Tp") { return "CPU 性能核" }
+    if key.hasPrefix("Te") { return "CPU 能效核" }
+    if key.hasPrefix("Tg") { return "GPU" }
+    if key.hasPrefix("Tm") { return "内存" }
+    return "其他"
+}
+
+func readSensors() -> SensorSnapshot? {
+    guard let path = fanctlPath(), let data = runProcess(path, ["sensors"]),
+          let text = String(data: data, encoding: .utf8) else { return nil }
+    var snap = SensorSnapshot()
+    for line in text.split(separator: "\n") {
+        let parts = line.split(separator: " ")
+        guard parts.count == 2, let v = Double(parts[1]) else { continue }
+        let key = String(parts[0])
+        guard key.hasPrefix("Tp") || key.hasPrefix("Te") ||
+              key.hasPrefix("Tg") || key.hasPrefix("Tm") else { continue }
+        snap.readings.append(SensorReading(
+            key: key,
+            name: sensorNames[key] ?? key,
+            group: sensorGroup(key),
+            value: v))
+    }
+    snap.readings.sort { $0.key < $1.key }
+    return snap
+}
+
 // MARK: - 外接硬盘
 
 struct VolumeInfo {
@@ -201,6 +260,11 @@ func readConnectedDrives() -> [DriveInfo] {
             st.spare = num(sm["AVAILABLE_SPARE"])
         }
         st.volumes = readVolumes(diskID: node)
+        if st.volumes.isEmpty {
+            // 瞬时失败（刚唤醒/卷正在挂载）时重试一次
+            usleep(250_000)
+            st.volumes = readVolumes(diskID: node)
+        }
         result.append(st)
     }
     return result
@@ -342,9 +406,25 @@ enum LoginItem {
 
 final class FanHelper {
     static let confPath = "/tmp/diskgard-fan.conf"
+    static let ctlPath = "/Library/PrivilegedHelperTools/diskgard-fanctl"
     static let plistPath = "/Library/LaunchDaemons/com.local.diskguard.fan.plist"
 
     var installed: Bool { FileManager.default.fileExists(atPath: Self.plistPath) }
+
+    private var cachedNeedsUpdate: Bool?
+
+    /// 已安装的助手是否过旧（旧版不识别 M5 的小写模式键）
+    var needsUpdate: Bool {
+        guard installed else { return false }
+        if let c = cachedNeedsUpdate { return c }
+        let out = runProcess(Self.ctlPath, ["version"])
+            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let n = !out.contains("fanctl 3")
+        cachedNeedsUpdate = n
+        return n
+    }
+
+    func resetVersionCache() { cachedNeedsUpdate = nil }
 
     var running: Bool {
         guard installed else { return false }
@@ -419,8 +499,10 @@ final class FanPanelVC: NSViewController {
     var onInstall: (() -> Void)?
     var onQuit: (() -> Void)?
     var onSettings: (() -> Void)?
+    var onMoreSensors: (() -> Void)?
 
     private let rpmLabel = NSTextField(labelWithString: "-- RPM")
+    private let actualLabel = NSTextField(labelWithString: "实际 --")
     private let modeLabel = NSTextField(labelWithString: "")
     private let slider = TrackingSlider()
     private var dragging = false
@@ -429,13 +511,17 @@ final class FanPanelVC: NSViewController {
     private let tempsButton = NSButton()
     private let tempsStack = NSStackView()
     private let diskStack = NSStackView()
-    private let cpuLabel = NSTextField(labelWithString: "CPU  --")
-    private let gpuLabel = NSTextField(labelWithString: "GPU  --")
+    private let warnLabel = NSTextField(labelWithString: "⚠︎ 实际转速未响应，可能被系统接管")
+    private let pLabel = NSTextField(labelWithString: "CPU 性能核  --")
+    private let eLabel = NSTextField(labelWithString: "CPU 能效核  --")
+    private let gLabel = NSTextField(labelWithString: "GPU  --")
+    private let mLabel = NSTextField(labelWithString: "内存  --")
+    private let moreButton = NSButton()
     private let installButton = NSButton()
-    private var tempsHidden = true
+    private var tempsHidden = false
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 340))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 380))
         root.translatesAutoresizingMaskIntoConstraints = false
 
         let stack = NSStackView()
@@ -476,8 +562,16 @@ final class FanPanelVC: NSViewController {
 
         rpmLabel.font = .monospacedDigitSystemFont(ofSize: 30, weight: .semibold)
         rpmLabel.alignment = .left
-        rpmLabel.widthAnchor.constraint(equalToConstant: 288).isActive = true
+        rpmLabel.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        warnLabel.font = .systemFont(ofSize: 11)
+        warnLabel.textColor = .systemOrange
+        warnLabel.isHidden = true
         rpmLabel.setContentHuggingPriority(.required, for: .horizontal)
+        actualLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        actualLabel.textColor = .secondaryLabelColor
+        actualLabel.alignment = .left
+        actualLabel.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        actualLabel.setContentHuggingPriority(.required, for: .horizontal)
         modeLabel.font = .systemFont(ofSize: 11)
         modeLabel.textColor = .secondaryLabelColor
 
@@ -503,7 +597,7 @@ final class FanPanelVC: NSViewController {
         presets.selectedSegment = 1
         presets.widthAnchor.constraint(equalToConstant: 288).isActive = true
 
-        tempsButton.title = "▸ 温度"
+        tempsButton.title = "▾ 温度"
         tempsButton.isBordered = false
         tempsButton.font = .systemFont(ofSize: 12)
         tempsButton.target = self
@@ -516,12 +610,18 @@ final class FanPanelVC: NSViewController {
         diskStack.alignment = .leading
         diskStack.spacing = 2
         tempsStack.addArrangedSubview(diskStack)
-        for l in [cpuLabel, gpuLabel] {
+        for l in [pLabel, eLabel, gLabel, mLabel] {
             l.font = .systemFont(ofSize: 11)
             l.textColor = .secondaryLabelColor
             tempsStack.addArrangedSubview(l)
         }
-        tempsStack.isHidden = true
+        moreButton.title = "更多传感器…"
+        moreButton.isBordered = false
+        moreButton.font = .systemFont(ofSize: 11)
+        moreButton.target = self
+        moreButton.action = #selector(moreSensorsTapped)
+        tempsStack.addArrangedSubview(moreButton)
+        tempsStack.isHidden = false
 
         let sep1 = NSBox(); sep1.boxType = .separator
         sep1.widthAnchor.constraint(equalToConstant: 288).isActive = true
@@ -548,12 +648,20 @@ final class FanPanelVC: NSViewController {
         bottom.widthAnchor.constraint(equalToConstant: 288).isActive = true
 
         stack.addArrangedSubview(header)
-        stack.addArrangedSubview(rpmLabel)
+        let rpmRow = NSStackView()
+        rpmRow.orientation = .horizontal
+        rpmRow.alignment = .firstBaseline
+        rpmRow.spacing = 8
+        rpmRow.addArrangedSubview(rpmLabel)
+        rpmRow.addArrangedSubview(actualLabel)
+        rpmRow.widthAnchor.constraint(equalToConstant: 288).isActive = true
+        stack.addArrangedSubview(rpmRow)
         stack.addArrangedSubview(modeLabel)
+        stack.addArrangedSubview(warnLabel)
         stack.addArrangedSubview(slider)
         stack.addArrangedSubview(presets)
         stack.setCustomSpacing(2, after: header)
-        stack.setCustomSpacing(10, after: rpmLabel)
+        stack.setCustomSpacing(10, after: rpmRow)
         stack.setCustomSpacing(12, after: slider)
         stack.addArrangedSubview(sep1)
         stack.setCustomSpacing(14, after: sep1)
@@ -579,6 +687,7 @@ final class FanPanelVC: NSViewController {
     }
     @objc private func presetChanged() { onPreset?(presets.selectedSegment) }
     @objc private func gearTapped() { onSettings?() }
+    @objc private func moreSensorsTapped() { onMoreSensors?() }
     @objc private func toggleTemps() {
         tempsHidden.toggle()
         tempsStack.isHidden = tempsHidden
@@ -587,30 +696,27 @@ final class FanPanelVC: NSViewController {
     @objc private func installTapped() { onInstall?() }
     @objc private func quitTapped() { onQuit?() }
 
-    func update(fan: FanInfo?, temps: MacTemps?, drives: [DriveInfo],
-                helperInstalled: Bool, helperRunning: Bool,
+    func update(fan: FanInfo?, temps: MacTemps?, sensors: SensorSnapshot?, drives: [DriveInfo],
+                displayRPM: Double, warning: Bool,
+                helperInstalled: Bool, helperRunning: Bool, helperNeedsUpdate: Bool,
                 overrideManualRPM: Double?, overrideAuto: Bool) {
         if let fan = fan {
-            let shownRPM: Double
-            if let r = overrideManualRPM { shownRPM = r }
-            else if overrideAuto { shownRPM = fan.rpm }
-            else if fan.mode == "manual" { shownRPM = fan.target }
-            else { shownRPM = fan.rpm }
-            if !dragging, Date() > suppressLabelUntil {
-                rpmLabel.stringValue = String(format: "%.0f RPM", (shownRPM / 10).rounded() * 10)
-            }
+            // 大号数字 = 设定/目标转速；旁边小数字 = 实际转速
+            let targetShown = dragging ? slider.doubleValue : (fan.target > 0 ? fan.target : displayRPM)
+            rpmLabel.stringValue = String(format: "%.0f RPM", (targetShown / 10).rounded() * 10)
+            actualLabel.stringValue = String(format: "实际 %.0f", displayRPM)
             slider.minValue = fan.min
             slider.maxValue = fan.max
             if let r = overrideManualRPM {
                 if !dragging { slider.doubleValue = min(max(r, fan.min), fan.max) }
-                modeLabel.stringValue = "手动 · \(Int(fan.min))–\(Int(fan.max)) RPM"
+                modeLabel.stringValue = "手动"
                 presets.selectedSegment = abs(r - fan.min) < 80 ? 0 : (abs(r - fan.max) < 80 ? 2 : -1)
             } else if overrideAuto {
                 slider.doubleValue = fan.min
-                modeLabel.stringValue = "自动 · \(Int(fan.min))–\(Int(fan.max)) RPM"
+                modeLabel.stringValue = "自动 · 由系统控制"
                 presets.selectedSegment = 1
             } else {
-                modeLabel.stringValue = "\(fan.modeText) · \(Int(fan.min))–\(Int(fan.max)) RPM"
+                modeLabel.stringValue = fan.mode == "manual" ? "手动" : "自动 · 由系统控制"
                 let pos = fan.mode == "auto" ? fan.min : fan.target
                 if !dragging, slider.cell?.isHighlighted != true {
                     slider.doubleValue = min(max(pos, fan.min), fan.max)
@@ -644,19 +750,28 @@ final class FanPanelVC: NSViewController {
         } else {
             for d in drives {
                 let cap = d.totalAll > 0 ? "\(gb(d.usedAll)) / \(gb(d.totalAll)) GB" : "未挂载"
-                let l = NSTextField(labelWithString: "\(d.name)  \(d.tempText)  ·  \(cap)")
+                let tempText = d.tempC == nil ? "无温度" : d.tempText
+                let l = NSTextField(labelWithString: "\(d.name)  \(tempText)  ·  \(cap)")
                 l.font = .systemFont(ofSize: 11)
                 l.textColor = .secondaryLabelColor
                 l.lineBreakMode = .byTruncatingTail
+                if d.tempC == nil { l.toolTip = "该硬盘不提供 SMART 温度" }
                 diskStack.addArrangedSubview(l)
             }
         }
-        cpuLabel.stringValue = temps?.cpu.map { String(format: "CPU  %.0f°C", $0) } ?? "CPU  --"
-        gpuLabel.stringValue = temps?.gpu.map { String(format: "GPU  %.0f°C", $0) } ?? "GPU  --"
+        pLabel.stringValue = sensors?.pMax.map { String(format: "CPU 性能核  %.0f°C", $0) } ?? "CPU 性能核  --"
+        eLabel.stringValue = sensors?.eMax.map { String(format: "CPU 能效核  %.0f°C", $0) } ?? "CPU 能效核  --"
+        gLabel.stringValue = sensors?.gpuMax.map { String(format: "GPU  %.0f°C", $0) } ?? "GPU  --"
+        mLabel.stringValue = sensors?.memMax.map { String(format: "内存  %.0f°C", $0) } ?? "内存  --"
 
-        let ready = helperInstalled && helperRunning
+        warnLabel.isHidden = !warning
+        let ready = helperInstalled && helperRunning && !helperNeedsUpdate
         installButton.isHidden = ready
-        installButton.title = helperInstalled ? "助手未运行，点此修复" : "安装风扇助手（一次授权）"
+        if helperNeedsUpdate {
+            installButton.title = "更新风扇助手（支持 M5）"
+        } else {
+            installButton.title = helperInstalled ? "助手未运行，点此修复" : "安装风扇助手（一次授权）"
+        }
         presets.isEnabled = ready
         slider.isEnabled = ready
     }
@@ -779,6 +894,13 @@ final class SettingsWindowController: NSWindowController {
         root.addArrangedSubview(uninstall)
 
         root.addArrangedSubview(close)
+
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let versionLabel = NSTextField(labelWithString: "FanGuard \(version)（build \(build)）")
+        versionLabel.font = .systemFont(ofSize: 11)
+        versionLabel.textColor = .tertiaryLabelColor
+        root.addArrangedSubview(versionLabel)
     }
 
     func present(connected: [DriveInfo]) {
@@ -998,6 +1120,68 @@ final class TutorialWindowController: NSWindowController, NSWindowDelegate {
     }
 }
 
+// MARK: - 传感器窗口
+
+final class SensorWindowController: NSWindowController {
+    private let textView = NSTextView()
+
+    init() {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 520),
+                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = "FanGuard 传感器"
+        w.isReleasedWhenClosed = false
+        w.center()
+        super.init(window: w)
+        let scroll = NSScrollView(frame: w.contentView?.bounds ?? .zero)
+        scroll.autoresizingMask = [.width, .height]
+        scroll.hasVerticalScroller = true
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        textView.textContainerInset = NSSize(width: 12, height: 12)
+        scroll.documentView = textView
+        w.contentView?.addSubview(scroll)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(fan: FanInfo?, actualRPM: Double, _ sensors: SensorSnapshot?, drives: [DriveInfo]) {
+        var lines: [String] = []
+        if let f = fan {
+            lines.append("风扇")
+            lines.append("  实际  \(String(format: "%.0f", actualRPM)) RPM")
+            lines.append("  目标  \(String(format: "%.0f", f.target)) RPM")
+            lines.append("  模式  \(f.modeText)")
+            lines.append("")
+        }
+        for g in ["CPU 性能核", "CPU 能效核", "GPU", "内存"] {
+            let rs = sensors?.readings.filter { $0.group == g } ?? []
+            if rs.isEmpty { continue }
+            lines.append(g)
+            for r in rs {
+                let key = r.key.padding(toLength: 5, withPad: " ", startingAt: 0)
+                if r.name == r.key {
+                    lines.append("  \(key)  \(String(format: "%.0f", r.value))°C")
+                } else {
+                    let name = r.name.padding(toLength: 14, withPad: " ", startingAt: 0)
+                    lines.append("  \(key)  \(name)  \(String(format: "%.0f", r.value))°C")
+                }
+            }
+            lines.append("")
+        }
+        if !drives.isEmpty {
+            lines.append("外接硬盘")
+            for d in drives {
+                let cap = d.totalAll > 0 ? "\(gb(d.usedAll)) / \(gb(d.totalAll)) GB" : "未挂载"
+                lines.append("  \(d.name)  \(d.tempText)  ·  \(cap)")
+            }
+        }
+        if lines.isEmpty { lines = ["暂无传感器数据"] }
+        textView.string = lines.joined(separator: "\n")
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
@@ -1014,13 +1198,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var fan: FanInfo?
     private var temps: MacTemps?
+    private var sensors: SensorSnapshot?
+    private var sensorWindow: SensorWindowController?
     private var allDrives: [DriveInfo] = []
     private var tick = 0
+    private var refreshing = false
 
     private var userMode: String?
     private var userRPM: Double = 0
     private var userTime = Date.distantPast
     private var mismatchSince: Date?
+    private var displayRPMValue: Double = 0
+    private var untrackedSince: Date?
+    private var warnUntracked = false
 
     // 模式防抖：连续 2 次读到同一模式才切换显示
     private var stableMode: String?
@@ -1074,6 +1264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.helper.setAuto()
             NSApp.terminate(nil)
         }
+        panel.onMoreSensors = { [weak self] in self?.showSensors() }
         panel.onSettings = { [weak self] in
             guard let self else { return }
             self.settings.present(connected: self.allDrives)
@@ -1088,7 +1279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.delegate = self
         popover.contentViewController = panel
-        popover.contentSize = NSSize(width: 320, height: 340)
+        popover.contentSize = NSSize(width: 320, height: 380)
 
         // 点到别的 App / 桌面时自动收起（`.transient` 在部分场景不触发）
         NotificationCenter.default.addObserver(
@@ -1122,6 +1313,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.showTutorial()
             } else if !self.helper.installed {
                 self.promptInstall()
+            } else if self.helper.needsUpdate {
+                self.promptUpdateHelper()
             }
         }
         logLine("FanGuard 启动")
@@ -1174,10 +1367,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func refresh() {
+        if refreshing { return }
+        refreshing = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let fan = readFanInfo()
             let temps = readMacTemps()
+            let sensors = readSensors()
             var drives: [DriveInfo]? = nil
             if self.tick % Int(kPollDrives / kPollFast) == 0 {
                 let d = readConnectedDrives()
@@ -1199,8 +1395,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         self.stableMode = fan.mode
                         self.pendingCount = 0
                     }
+                    // 迟滞：变化超过 30 转才更新，避免数字每秒跳动
+                    if self.displayRPMValue <= 0 || abs(fan.rpm - self.displayRPMValue) >= 30 {
+                        self.displayRPMValue = fan.rpm
+                    }
+                    if fan.mode == "manual" && (fan.target - fan.rpm) > 500 {
+                        if self.untrackedSince == nil { self.untrackedSince = Date() }
+                        self.warnUntracked = Date().timeIntervalSince(self.untrackedSince!) > 5
+                    } else {
+                        self.untrackedSince = nil
+                        self.warnUntracked = false
+                    }
                 }
                 if let temps = temps { self.temps = temps }
+                if let sensors = sensors { self.sensors = sensors }
                 if let drives = drives {
                     self.allDrives = drives
                     self.store.seedIfNeeded(from: drives)
@@ -1214,6 +1422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         self.helper.heartbeat(f.target > 0 ? f.target : f.rpm)
                     }
                 }
+                self.refreshing = false
                 self.updateUI()
             }
         }
@@ -1229,9 +1438,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let (manualRPM, autoMode) = overrideState()
         var displayFan = fan
         if let sm = stableMode { displayFan?.mode = sm }
-        panel.update(fan: displayFan, temps: temps, drives: shown,
+        panel.update(fan: displayFan, temps: temps, sensors: sensors, drives: shown,
+                     displayRPM: displayRPMValue, warning: warnUntracked,
                      helperInstalled: helper.installed, helperRunning: helper.running,
+                     helperNeedsUpdate: helper.needsUpdate,
                      overrideManualRPM: manualRPM, overrideAuto: autoMode)
+        if let sw = sensorWindow, sw.window?.isVisible == true {
+            sw.update(fan: displayFan, actualRPM: displayRPMValue, sensors, drives: shown)
+        }
     }
 
     private func overrideState() -> (Double?, Bool) {
@@ -1258,6 +1472,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return (m == "manual" ? userRPM : nil, m == "auto")
     }
 
+    private func showSensors() {
+        if sensorWindow == nil { sensorWindow = SensorWindowController() }
+        let shown = allDrives.filter { store.contains($0.id) }
+        var df = fan
+        if let sm = stableMode { df?.mode = sm }
+        sensorWindow?.update(fan: df, actualRPM: displayRPMValue, sensors, drives: shown)
+        sensorWindow?.showWindow(nil)
+        sensorWindow?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     private func showTutorial() {
         if tutorial == nil {
             let t = TutorialWindowController()
@@ -1266,6 +1491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 UserDefaults.standard.set(true, forKey: "seenTutorial")
                 self.tutorial = nil
                 if !self.helper.installed { self.promptInstall() }
+                else if self.helper.needsUpdate { self.promptUpdateHelper() }
             }
             tutorial = t
         }
@@ -1285,11 +1511,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if a.runModal() == .alertFirstButtonReturn { installHelper() }
     }
 
+    private func promptUpdateHelper() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "更新风扇助手（支持 M5）"
+        a.informativeText = "检测到旧版助手。\n\n新版会自动识别 M5 使用的小写模式键 F0md；不更新的话，M5 上设置转速可能显示成功但风扇不动。\n\n需要一次管理员授权。"
+        a.alertStyle = .informational
+        a.addButton(withTitle: "更新")
+        a.addButton(withTitle: "稍后")
+        if a.runModal() == .alertFirstButtonReturn { installHelper() }
+    }
+
     private func installHelper() {
         helper.install { [weak self] ok, msg in
             guard let self else { return }
             if ok {
                 logLine("风扇助手安装成功")
+                self.helper.resetVersionCache()
                 self.helper.setAuto()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
             } else {
@@ -1395,9 +1633,20 @@ func dumpMode() -> Never {
     if let t = readMacTemps() {
         print("CPU: \(t.cpu.map { String(format: "%.0f", $0) } ?? "--")°C  GPU: \(t.gpu.map { String(format: "%.0f", $0) } ?? "--")°C")
     }
+    if let sn = readSensors() {
+        func f(_ v: Double?) -> String { v.map { String(format: "%.0f", $0) } ?? "--" }
+        print("传感器: CPU-P \(f(sn.pMax))°C  CPU-E \(f(sn.eMax))°C  GPU \(f(sn.gpuMax))°C  内存 \(f(sn.memMax))°C")
+    }
     for d in readConnectedDrives() {
         print("硬盘: \(d.name) \(d.tempText) · \(gb(d.usedAll)) / \(gb(d.totalAll)) GB · \(d.healthText) [\(d.id)]")
     }
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--selftest") {
+    let vc = FanPanelVC()
+    _ = vc.view
+    print("panel ok")
     exit(0)
 }
 

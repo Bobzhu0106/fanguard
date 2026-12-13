@@ -12,3 +12,6 @@ build/
 
 # 生成的图标中间产物
 /icon/AppIcon.iconset/
+
+# 测试编译产物
+/tests/mode_key_sim

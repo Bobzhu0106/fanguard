@@ -81,6 +81,18 @@ macOS 对 SMC 写入要求 root。点面板底部的 **「安装风扇助手（�
 
 ---
 
+## 芯片支持
+
+- **M1–M5**：模式键自动探测（M5 用小写 `F0md`，M1/M4 用大写 `F0Md`）
+- M4 额外支持 `Ftst` 解锁回退
+- 旧版助手不识别 M5，App 会提示「更新风扇助手（支持 M5）」
+
+## 多风扇与诊断
+
+- 支持多风扇（MacBook Pro 双风扇会同时设置）
+- 每个风扇独立探测模式键大小写
+- 终端诊断：`/Applications/FanGuard.app/Contents/Resources/fanctl doctor`
+
 ## 实现
 
 - **读取**：`fanctl read`，走 AppleSMC，无需权限

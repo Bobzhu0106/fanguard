@@ -23,6 +23,7 @@ typedef unsigned int UInt32;
 #define SMC_CMD_READ_BYTES  5
 #define SMC_CMD_WRITE_BYTES 6
 #define SMC_CMD_READ_KEYINFO 9
+#define SMC_CMD_READ_INDEX 8
 
 typedef struct { char major, minor, build, reserved[1]; UInt16 release; } SMCKeyData_vers_t;
 typedef struct { UInt16 version, length; UInt32 cpuPLimit, gpuPLimit, memPLimit; } SMCKeyData_pLimitData_t;
@@ -134,6 +135,117 @@ static int write_float(const char *key, float f) {
     return smc_write_key(key, &le, 4) == kIOReturnSuccess ? 0 : -1;
 }
 
+
+static int smc_key_count(void) {
+    SMCVal_t v;
+    if (smc_read_key("#KEY", &v) != kIOReturnSuccess) return 0;
+    if (v.dataSize == 4)
+        return (v.bytes[0] << 24) | (v.bytes[1] << 16) | (v.bytes[2] << 8) | v.bytes[3];
+    return 0;
+}
+
+static int smc_key_at(int idx, char key[5]) {
+    SMCKeyData_t in, out;
+    memset(&in, 0, sizeof in);
+    memset(&out, 0, sizeof out);
+    in.data8 = SMC_CMD_READ_INDEX;
+    in.data32 = idx;
+    if (smc_call(KERNEL_INDEX_SMC, &in, &out) != kIOReturnSuccess) return -1;
+    key[0] = (char)(out.key >> 24);
+    key[1] = (char)(out.key >> 16);
+    key[2] = (char)(out.key >> 8);
+    key[3] = (char)(out.key);
+    key[4] = 0;
+    return 0;
+}
+
+static float smc_val_float(const SMCVal_t *v) {
+    if (v->dataSize == 4 && memcmp(v->dataType, "flt ", 4) == 0) {
+        float f; memcpy(&f, v->bytes, 4); return f;
+    }
+    if (v->dataSize == 2 && memcmp(v->dataType, "sp78", 4) == 0) {
+        int raw = (int8_t)v->bytes[0] * 256 + v->bytes[1];
+        return raw / 256.0f;
+    }
+    if (v->dataSize == 2 && memcmp(v->dataType, "fpe2", 4) == 0)
+        return ((v->bytes[0] << 8) | v->bytes[1]) / 4.0f;
+    return -999.0f;
+}
+
+
+// 模式键大小写随代际变化：M5 是 F0md/F1md（小写），M1/M4 是 F0Md（大写）。
+// 每个风扇独立探测：优先小写，读不到再回退大写。
+static char g_mode_key[8][5];
+static int  g_mode_known[8];
+
+static const char *mode_key_for(int fan) {
+    if (fan < 0 || fan >= 8) fan = 0;
+    if (g_mode_known[fan]) return g_mode_key[fan];
+
+    char lower[5], upper[5];
+    snprintf(lower, 5, "F%dmd", fan);
+    snprintf(upper, 5, "F%dMd", fan);
+    const char *cands[2] = {lower, upper};
+    for (int i = 0; i < 2; i++) {
+        SMCVal_t v;
+        if (smc_read_key(cands[i], &v) == kIOReturnSuccess && v.dataSize > 0) {
+            strncpy(g_mode_key[fan], cands[i], 4);
+            g_mode_key[fan][4] = 0;
+            g_mode_known[fan] = 1;
+            return g_mode_key[fan];
+        }
+    }
+    strncpy(g_mode_key[fan], upper, 4);
+    g_mode_key[fan][4] = 0;
+    g_mode_known[fan] = 1;
+    return g_mode_key[fan];
+}
+
+static int fan_count(void) {
+    SMCVal_t v;
+    if (smc_read_key("FNum", &v) != kIOReturnSuccess) return 1;
+    return v.bytes[0] > 0 ? v.bytes[0] : 1;
+}
+
+static int ftst_available(void) {
+    SMCVal_t v;
+    return smc_read_key("Ftst", &v) == kIOReturnSuccess && v.dataSize > 0;
+}
+
+static int set_fan_manual(int fan, float rpm) {
+    char k[5];
+    SMCVal_t mn, mx;
+    float lo = 1000, hi = 6000;
+    snprintf(k, 5, "F%dMn", fan); if (smc_read_key(k, &mn) == kIOReturnSuccess) lo = val_to_float(&mn);
+    snprintf(k, 5, "F%dMx", fan); if (smc_read_key(k, &mx) == kIOReturnSuccess) hi = val_to_float(&mx);
+    if (rpm < lo) rpm = lo;
+    if (rpm > hi) rpm = hi;
+
+    unsigned char one = 1;
+    kern_return_t w = smc_write_key(mode_key_for(fan), &one, 1);
+    if (w != kIOReturnSuccess && ftst_available()) {
+        unsigned char t = 1;
+        if (smc_write_key("Ftst", &t, 1) == kIOReturnSuccess) {
+            usleep(500000);
+            for (int i = 0; i < 20 && w != kIOReturnSuccess; i++) {
+                w = smc_write_key(mode_key_for(fan), &one, 1);
+                if (w != kIOReturnSuccess) usleep(100000);
+            }
+        }
+    }
+    if (w != kIOReturnSuccess) return -1;
+
+    snprintf(k, 5, "F%dTg", fan);
+    float le = rpm;
+    if (smc_write_key(k, &le, 4) != kIOReturnSuccess) return -2;
+    return 0;
+}
+
+static int set_fan_auto(int fan) {
+    unsigned char zero = 0;
+    return smc_write_key(mode_key_for(fan), &zero, 1) == kIOReturnSuccess ? 0 : -1;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: fanctl read | set <rpm> | auto | test <rpm> <sec>\n");
@@ -147,6 +259,11 @@ int main(int argc, char **argv) {
 
     const char *cmd = argv[1];
 
+    if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0) {
+        printf("fanctl 3\n");
+        return 0;
+    }
+
     if (strcmp(cmd, "read") == 0) {
         SMCVal_t num, ac, mn, mx, md;
         if (smc_read_key("FNum", &num) != kIOReturnSuccess) { printf("no fan\n"); return 1; }
@@ -157,8 +274,7 @@ int main(int argc, char **argv) {
             snprintf(k, 5, "F%dAc", i); smc_read_key(k, &ac);
             snprintf(k, 5, "F%dMn", i); smc_read_key(k, &mn);
             snprintf(k, 5, "F%dMx", i); smc_read_key(k, &mx);
-            snprintf(k, 5, "F%dMd", i); kern_return_t rm = smc_read_key(k, &md);
-            if (rm != kIOReturnSuccess) { snprintf(k, 5, "F%0dmd", i); smc_read_key(k, &md); }
+            smc_read_key(mode_key_for(i), &md);
             float m = val_to_float(&md);
             char kt[5]; snprintf(kt, 5, "F%dTg", i);
             SMCVal_t tg; smc_read_key(kt, &tg);
@@ -191,86 +307,124 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "set") == 0 || strcmp(cmd, "test") == 0) {
         float rpm = (argc >= 3) ? atof(argv[2]) : 2000.0f;
-        SMCVal_t mn, mx;
-        float lo = 1000, hi = 4900;
-        if (smc_read_key("F0Mn", &mn) == kIOReturnSuccess) lo = val_to_float(&mn);
-        if (smc_read_key("F0Mx", &mx) == kIOReturnSuccess) hi = val_to_float(&mx);
-        if (rpm < lo) rpm = lo;
-        if (rpm > hi) rpm = hi;
-
-        /* 切手动：先直写 F0Md=1；失败则尝试 Ftst 解锁后重试 */
-        unsigned char one = 1;
-        kern_return_t w = smc_write_key("F0Md", &one, 1);
-        if (w != kIOReturnSuccess) {
-            unsigned char t = 1;
-            kern_return_t ft = smc_write_key("Ftst", &t, 1);
-            if (ft == kIOReturnSuccess) {
-                usleep(500000);
-                for (int i = 0; i < 20 && w != kIOReturnSuccess; i++) {
-                    w = smc_write_key("F0Md", &one, 1);
-                    if (w != kIOReturnSuccess) usleep(100000);
-                }
-            }
-            if (w != kIOReturnSuccess) {
-                fprintf(stderr, "set manual mode failed: 0x%08x%s\n", w,
-                        w == 0xe00002c1 ? " (kIOReturnNotPrivileged，需要 root)" : "");
-                return 2;
+        int n = fan_count();
+        int failed = 0;
+        for (int i = 0; i < n; i++) {
+            int rc = set_fan_manual(i, rpm);
+            if (rc != 0) {
+                fprintf(stderr, "fan%d: set manual failed (%d)%s\n", i, rc,
+                        rc == -1 ? " (权限或固件拒绝)" : "");
+                failed++;
+            } else {
+                printf("fan%d target=%.0f rpm key=%s\n", i, rpm, mode_key_for(i));
             }
         }
-
-        if (write_float("F0Tg", rpm) != 0) {
-            fprintf(stderr, "set target failed\n");
-            unsigned char zero = 0; smc_write_key("F0Md", &zero, 1);
-            return 3;
-        }
-        printf("target=%.0f rpm\n", rpm);
+        if (failed == n) return 2;
 
         if (strcmp(cmd, "test") == 0) {
             int sec = (argc >= 4) ? atoi(argv[3]) : 4;
             sleep(sec);
-            SMCVal_t ac;
-            smc_read_key("F0Ac", &ac);
-            printf("actual=%.0f rpm\n", val_to_float(&ac));
-            unsigned char zero = 0;
-            kern_return_t ar = smc_write_key("F0Md", &zero, 1);
-            usleep(1500000); /* SMC 模式切换有延迟，等一等再回读 */
-            SMCVal_t md;
-            smc_read_key("F0Md", &md);
-            printf("auto write=0x%08x final_mode=%s\n", ar,
-                   val_to_float(&md) == 1 ? "manual" : "auto");
-            smc_read_key("F0Ac", &ac);
-            printf("final_rpm=%.0f\n", val_to_float(&ac));
+            for (int i = 0; i < n; i++) {
+                char k[5]; SMCVal_t ac;
+                snprintf(k, 5, "F%dAc", i);
+                smc_read_key(k, &ac);
+                printf("fan%d actual=%.0f\n", i, val_to_float(&ac));
+            }
+            for (int i = 0; i < n; i++) set_fan_auto(i);
+            usleep(1500000);
+            for (int i = 0; i < n; i++) {
+                SMCVal_t md;
+                smc_read_key(mode_key_for(i), &md);
+                printf("fan%d final_mode=%s\n", i, val_to_float(&md) == 1 ? "manual" : "auto");
+            }
             fflush(stdout);
         }
         return 0;
     }
 
     if (strcmp(cmd, "auto") == 0) {
-        unsigned char zero = 0;
-        kern_return_t w = smc_write_key("F0Md", &zero, 1);
+        int n = fan_count();
+        int bad = 0;
+        for (int i = 0; i < n; i++) if (set_fan_auto(i) != 0) bad++;
         usleep(1500000);
-        SMCVal_t md;
-        smc_read_key("F0Md", &md);
-        float m = val_to_float(&md);
-        if (m == 1) { /* 再试一次 */
-            w = smc_write_key("F0Md", &zero, 1);
-            usleep(1500000);
-            smc_read_key("F0Md", &md);
-            m = val_to_float(&md);
+        for (int i = 0; i < n; i++) {
+            SMCVal_t md;
+            smc_read_key(mode_key_for(i), &md);
+            float m = val_to_float(&md);
+            printf("fan%d mode=%s key=%s\n", i, m == 1 ? "manual" : "auto", mode_key_for(i));
+            if (m == 1) bad++;
         }
-        printf("auto write=0x%08x mode=%s\n", w, m == 1 ? "manual" : "auto");
-        if (m == 1) {
-            fprintf(stderr, "恢复自动失败（SMC 返回 0x%08x）\n", w);
-            return 4;
-        }
-        fflush(stdout);
-        return 0;
+        return bad ? 4 : 0;
     }
 
     if (strcmp(cmd, "auto-fast") == 0) {
-        unsigned char zero = 0;
-        kern_return_t w = smc_write_key("F0Md", &zero, 1);
-        return w == kIOReturnSuccess ? 0 : 2;
+        int n = fan_count();
+        int bad = 0;
+        for (int i = 0; i < n; i++) if (set_fan_auto(i) != 0) bad++;
+        return bad ? 2 : 0;
+    }
+
+    if (strcmp(cmd, "selftest") == 0) {
+        int n = fan_count();
+        int pass = n >= 1;
+        printf("fanctl 3 selftest\n");
+        printf("fans=%d\n", n);
+        for (int i = 0; i < n; i++) {
+            SMCVal_t ac, mn, mx, tg, md;
+            char k[5];
+            snprintf(k, 5, "F%dAc", i); smc_read_key(k, &ac);
+            snprintf(k, 5, "F%dMn", i); smc_read_key(k, &mn);
+            snprintf(k, 5, "F%dMx", i); smc_read_key(k, &mx);
+            snprintf(k, 5, "F%dTg", i); smc_read_key(k, &tg);
+            const char *mk = mode_key_for(i);
+            smc_read_key(mk, &md);
+            int ok = (mk[0] == 'F') && val_to_float(&ac) >= 0 && val_to_float(&mx) > 0;
+            if (!ok) pass = 0;
+            printf("fan%d %s key=%s rpm=%.0f range=%.0f-%.0f target=%.0f mode=%s\n",
+                   i, ok ? "PASS" : "FAIL", mk, val_to_float(&ac), val_to_float(&mn),
+                   val_to_float(&mx), val_to_float(&tg),
+                   val_to_float(&md) == 1 ? "manual" : "auto");
+        }
+        printf("mode_key_order=lowercase-first (M5=F0md, M1/M4=F0Md)\n");
+        printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
+        return pass ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "doctor") == 0) {
+        int n = fan_count();
+        printf("fanctl 3 doctor\n");
+        printf("fans=%d\n", n);
+        for (int i = 0; i < n; i++) {
+            char k[5]; SMCVal_t ac, mn, mx, tg, md;
+            snprintf(k, 5, "F%dAc", i); smc_read_key(k, &ac);
+            snprintf(k, 5, "F%dMn", i); smc_read_key(k, &mn);
+            snprintf(k, 5, "F%dMx", i); smc_read_key(k, &mx);
+            snprintf(k, 5, "F%dTg", i); smc_read_key(k, &tg);
+            smc_read_key(mode_key_for(i), &md);
+            printf("fan%d rpm=%.0f min=%.0f max=%.0f target=%.0f mode=%s key=%s ftst=%s\n",
+                   i, val_to_float(&ac), val_to_float(&mn), val_to_float(&mx),
+                   val_to_float(&tg),
+                   val_to_float(&md) == 1 ? "manual" : "auto",
+                   mode_key_for(i),
+                   ftst_available() ? "yes" : "no");
+        }
+        return 0;
+    }
+
+    if (strcmp(cmd, "sensors") == 0) {
+        int n = smc_key_count();
+        printf("keys=%d\n", n);
+        for (int i = 0; i < n; i++) {
+            char key[5];
+            if (smc_key_at(i, key) != 0) continue;
+            if (key[0] != 'T') continue;
+            SMCVal_t v;
+            if (smc_read_key(key, &v) != kIOReturnSuccess) continue;
+            float f = smc_val_float(&v);
+            if (f > -900.0f && f > 0.0f && f < 150.0f)
+                printf("%s %.1f\n", key, f);
+        }
+        return 0;
     }
 
     fprintf(stderr, "unknown command\n");
