@@ -60,6 +60,10 @@ if [ -d "$LEGACY_APP" ] && [ "$(bundle_id "$LEGACY_APP")" = "$BUNDLE_ID" ]; then
   FOUND_OLD=1
 fi
 
+if [ -d "$DEST_APP" ] && [ "$(bundle_id "$DEST_APP")" != "$BUNDLE_ID" ]; then
+  fail "/Applications/FanGuard.app 不是 FanGuard（可能是别的 App）。请先手动移走它再运行本脚本。"
+fi
+
 HELPER_NEEDS_UPDATE=0
 if [ -f "$HELPER_PLIST" ] || [ -f "$HELPER_CTL" ]; then
   CUR_HELPER="$("$HELPER_CTL" version 2>/dev/null || true)"
