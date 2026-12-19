@@ -189,6 +189,69 @@ func readSensors() -> SensorSnapshot? {
     return snap
 }
 
+// MARK: - 温度控制
+
+struct TempControlSettings {
+    var source: String = "avg"
+    var startTemp: Double = 55
+    var fullTemp: Double = 85
+
+    static func load() -> TempControlSettings {
+        let d = UserDefaults.standard
+        var s = TempControlSettings()
+        if let src = d.string(forKey: "tempControlSource") { s.source = src }
+        if d.object(forKey: "tempControlStart") != nil { s.startTemp = d.double(forKey: "tempControlStart") }
+        if d.object(forKey: "tempControlFull") != nil { s.fullTemp = d.double(forKey: "tempControlFull") }
+        if s.startTemp < 20 { s.startTemp = 55 }
+        if s.fullTemp <= s.startTemp { s.fullTemp = s.startTemp + 10 }
+        return s
+    }
+
+    func save() {
+        let d = UserDefaults.standard
+        d.set(source, forKey: "tempControlSource")
+        d.set(startTemp, forKey: "tempControlStart")
+        d.set(fullTemp, forKey: "tempControlFull")
+    }
+}
+
+let kTempSources: [(id: String, name: String)] = [
+    ("avg", "平均（部件最高温）"),
+    ("max", "全部最高"),
+    ("cpu_p", "CPU 性能核"),
+    ("cpu_e", "CPU 能效核"),
+    ("gpu", "GPU"),
+    ("mem", "内存"),
+]
+
+func tempSourceName(_ id: String) -> String {
+    kTempSources.first { $0.id == id }?.name ?? id
+}
+
+func temperatureForSource(_ sensors: SensorSnapshot?, source: String) -> Double? {
+    guard let s = sensors else { return nil }
+    let vals = [s.pMax, s.eMax, s.gpuMax, s.memMax].compactMap { $0 }
+    switch source {
+    case "cpu_p": return s.pMax
+    case "cpu_e": return s.eMax
+    case "gpu":   return s.gpuMax
+    case "mem":   return s.memMax
+    case "max":   return vals.max()
+    default:
+        guard !vals.isEmpty else { return nil }
+        return vals.reduce(0, +) / Double(vals.count)
+    }
+}
+
+func rpmForTemperature(_ temp: Double, settings: TempControlSettings, min minRPM: Double, max maxRPM: Double) -> Double {
+    if maxRPM <= minRPM { return minRPM }
+    if temp <= settings.startTemp { return minRPM }
+    if temp >= settings.fullTemp { return maxRPM }
+    let span = max(1, settings.fullTemp - settings.startTemp)
+    let ratio = (temp - settings.startTemp) / span
+    return minRPM + (maxRPM - minRPM) * ratio
+}
+
 // MARK: - 外接硬盘
 
 struct VolumeInfo {
@@ -587,10 +650,11 @@ final class FanPanelVC: NSViewController {
         }
         slider.widthAnchor.constraint(equalToConstant: 288).isActive = true
 
-        presets.segmentCount = 3
+        presets.segmentCount = 4
         presets.setLabel("静音", forSegment: 0)
         presets.setLabel("自动", forSegment: 1)
         presets.setLabel("游戏", forSegment: 2)
+        presets.setLabel("温控", forSegment: 3)
         presets.trackingMode = .selectOne
         presets.target = self
         presets.action = #selector(presetChanged)
@@ -698,16 +762,32 @@ final class FanPanelVC: NSViewController {
 
     func update(fan: FanInfo?, temps: MacTemps?, sensors: SensorSnapshot?, drives: [DriveInfo],
                 displayRPM: Double, warning: Bool,
+                tempControlActive: Bool, tempSourceName: String?,
+                tempReading: Double?, tempTargetRPM: Double?,
                 helperInstalled: Bool, helperRunning: Bool, helperNeedsUpdate: Bool,
                 overrideManualRPM: Double?, overrideAuto: Bool) {
         if let fan = fan {
             // 大号数字 = 设定/目标转速；旁边小数字 = 实际转速
-            let targetShown = dragging ? slider.doubleValue : (fan.target > 0 ? fan.target : displayRPM)
+            let targetShown: Double
+            if dragging {
+                targetShown = slider.doubleValue
+            } else if tempControlActive {
+                targetShown = tempTargetRPM ?? fan.min
+            } else {
+                targetShown = fan.target > 0 ? fan.target : displayRPM
+            }
             rpmLabel.stringValue = String(format: "%.0f RPM", (targetShown / 10).rounded() * 10)
             actualLabel.stringValue = String(format: "实际 %.0f", displayRPM)
             slider.minValue = fan.min
             slider.maxValue = fan.max
-            if let r = overrideManualRPM {
+            if tempControlActive {
+                if !dragging {
+                    slider.doubleValue = min(max(tempTargetRPM ?? fan.min, fan.min), fan.max)
+                }
+                let t = tempReading.map { String(format: "%.0f°C", $0) } ?? "--"
+                modeLabel.stringValue = "温控 · \(tempSourceName ?? "") \(t)"
+                presets.selectedSegment = 3
+            } else if let r = overrideManualRPM {
                 if !dragging { slider.doubleValue = min(max(r, fan.min), fan.max) }
                 modeLabel.stringValue = "手动"
                 presets.selectedSegment = abs(r - fan.min) < 80 ? 0 : (abs(r - fan.max) < 80 ? 2 : -1)
@@ -800,10 +880,15 @@ final class SettingsWindowController: NSWindowController {
     private let loginSwitch = NSSwitch()
     private let driveStack = NSStackView()
     private let addButton = NSButton()
+    private let tempPopup = NSPopUpButton()
+    private let startStepper = NSStepper()
+    private let fullStepper = NSStepper()
+    private let startValueLabel = NSTextField(labelWithString: "55°C")
+    private let fullValueLabel = NSTextField(labelWithString: "85°C")
 
     init(store: DriveStore) {
         self.store = store
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 480),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 660),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "FanGuard 设置"
         w.isReleasedWhenClosed = false
@@ -880,6 +965,70 @@ final class SettingsWindowController: NSWindowController {
         root.addArrangedSubview(addButton)
         root.addArrangedSubview(note)
 
+        let tempTitle = NSTextField(labelWithString: "温度控制")
+        tempTitle.font = .boldSystemFont(ofSize: 13)
+
+        tempPopup.removeAllItems()
+        for src in kTempSources { tempPopup.addItem(withTitle: src.name) }
+        tempPopup.target = self
+        tempPopup.action = #selector(tempSettingsChanged)
+        tempPopup.widthAnchor.constraint(equalToConstant: 200).isActive = true
+
+        let sourceRow = NSStackView()
+        sourceRow.orientation = .horizontal
+        sourceRow.spacing = 8
+        sourceRow.widthAnchor.constraint(equalToConstant: 360).isActive = true
+        let sourceLabel = NSTextField(labelWithString: "感应来源")
+        let sourceSpacer = NSView()
+        sourceSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        sourceRow.addArrangedSubview(sourceLabel)
+        sourceRow.addArrangedSubview(sourceSpacer)
+        sourceRow.addArrangedSubview(tempPopup)
+
+        startStepper.minValue = 30
+        startStepper.maxValue = 90
+        startStepper.increment = 5
+        startStepper.valueWraps = false
+        startStepper.target = self
+        startStepper.action = #selector(tempSettingsChanged)
+        fullStepper.minValue = 35
+        fullStepper.maxValue = 100
+        fullStepper.increment = 5
+        fullStepper.valueWraps = false
+        fullStepper.target = self
+        fullStepper.action = #selector(tempSettingsChanged)
+
+        func tempRow(_ title: String, _ label: NSTextField, _ stepper: NSStepper) -> NSStackView {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.spacing = 6
+            row.widthAnchor.constraint(equalToConstant: 360).isActive = true
+            let l = NSTextField(labelWithString: title)
+            let sp = NSView()
+            sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            label.widthAnchor.constraint(equalToConstant: 48).isActive = true
+            label.alignment = .right
+            row.addArrangedSubview(l)
+            row.addArrangedSubview(sp)
+            row.addArrangedSubview(label)
+            row.addArrangedSubview(stepper)
+            return row
+        }
+        let startRow = tempRow("起始温度", startValueLabel, startStepper)
+        let fullRow = tempRow("满转温度", fullValueLabel, fullStepper)
+
+        let tempNote = NSTextField(wrappingLabelWithString: "低于起始温度用最低转速；达到满转温度用最高转速，中间线性过渡。按面板上的「温控」预设生效。")
+        tempNote.font = .systemFont(ofSize: 11)
+        tempNote.textColor = .secondaryLabelColor
+        tempNote.preferredMaxLayoutWidth = 360
+
+        root.addArrangedSubview(tempTitle)
+        root.addArrangedSubview(sourceRow)
+        root.addArrangedSubview(startRow)
+        root.addArrangedSubview(fullRow)
+        root.addArrangedSubview(tempNote)
+
         let settingsFlex = NSView()
         settingsFlex.setContentHuggingPriority(.defaultLow, for: .vertical)
         root.addArrangedSubview(settingsFlex)
@@ -950,6 +1099,40 @@ final class SettingsWindowController: NSWindowController {
             driveStack.addArrangedSubview(row)
         }
         addButton.isEnabled = connected.contains { !store.contains($0.id) }
+
+        let ts = TempControlSettings.load()
+        if let idx = kTempSources.firstIndex(where: { $0.id == ts.source }) {
+            tempPopup.selectItem(at: idx)
+        }
+        startStepper.integerValue = Int(ts.startTemp)
+        fullStepper.integerValue = Int(ts.fullTemp)
+        startValueLabel.stringValue = "\(Int(ts.startTemp))°C"
+        fullValueLabel.stringValue = "\(Int(ts.fullTemp))°C"
+    }
+
+    @objc private func tempSettingsChanged() {
+        var ts = TempControlSettings.load()
+        let idx = tempPopup.indexOfSelectedItem
+        if idx >= 0 && idx < kTempSources.count { ts.source = kTempSources[idx].id }
+        var start = Double(startStepper.integerValue)
+        var full = Double(fullStepper.integerValue)
+        if start < 30 { start = 30 }
+        if start > 90 { start = 90 }
+        if full <= start + 4 {
+            full = start + 5
+            fullStepper.integerValue = Int(full)
+        }
+        if full > 100 { full = 100 }
+        if full <= start + 4 {
+            start = full - 5
+            startStepper.integerValue = Int(start)
+        }
+        ts.startTemp = start
+        ts.fullTemp = full
+        ts.save()
+        startValueLabel.stringValue = "\(Int(start))°C"
+        fullValueLabel.stringValue = "\(Int(full))°C"
+        onChanged?()
     }
 
     @objc private func toggleLogin() {
@@ -994,13 +1177,13 @@ final class TutorialWindowController: NSWindowController, NSWindowDelegate {
         Page(symbol: "fan", title: "欢迎使用 FanGuard",
              body: "FanGuard 常驻在菜单栏，帮你控制 Mac 风扇，并随时查看外接硬盘的温度与容量。"),
         Page(symbol: "slider.horizontal.3", title: "调风扇",
-             body: "菜单栏显示实时转速。点一下打开面板：拖动滑块即可调速，也可以用「静音 / 自动 / 游戏」三个预设。"),
+             body: "菜单栏显示实时转速。点一下打开面板：拖动滑块即可调速，也可以用「静音 / 自动 / 游戏 / 温控」四个预设。"),
         Page(symbol: "thermometer.medium", title: "看温度",
              body: "面板里点「▸ 温度」展开：Mac 的 CPU / GPU 温度，以及每块已连接外接硬盘的温度和容量。"),
         Page(symbol: "externaldrive", title: "外接硬盘",
              body: "设置里可以添加或移除要监控的硬盘。推出硬盘后数据自动消失，重新接入会自动出现。"),
         Page(symbol: "gearshape", title: "设置与首次授权",
-             body: "点面板右上角的 ⚙ 进入设置：开机自启、管理硬盘、重看教程、卸载。\n第一次调速会要求安装一次风扇助手，只需授权一次。"),
+             body: "点面板右上角的 ⚙ 进入设置：开机自启、管理硬盘、温度控制、重看教程、卸载。\n第一次调速会要求安装一次风扇助手，只需授权一次。"),
     ]
 
     private let iconView = NSImageView()
@@ -1206,6 +1389,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var userMode: String?
     private var userRPM: Double = 0
+    private var tempControlEnabled = UserDefaults.standard.bool(forKey: "tempControlEnabled")
+    private var tempSettings = TempControlSettings.load()
+    private var tempReading: Double?
+    private var tempTargetRPM: Double?
     private var userTime = Date.distantPast
     private var mismatchSince: Date?
     private var displayRPMValue: Double = 0
@@ -1233,6 +1420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panel.loadViewIfNeeded()
         panel.onSlider = { [weak self] rpm in
             guard let self, self.helper.installed, let fan = self.fan else { return }
+            self.disableTempControl()
             self.userMode = "manual"; self.userRPM = rpm; self.userTime = Date()
             self.helper.setManual(rpm)
             self.panel.setSliderValue(rpm)
@@ -1240,6 +1428,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         panel.onPreset = { [weak self] idx in
             guard let self, self.helper.installed, let fan = self.fan else { return }
+            if idx == 3 {
+                self.enableTempControl()
+                self.panel.setPreset(3)
+                return
+            }
+            self.disableTempControl()
             switch idx {
             case 0:
                 self.userMode = "manual"; self.userRPM = fan.min; self.userTime = Date()
@@ -1271,7 +1465,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         settings = SettingsWindowController(store: store)
-        settings.onChanged = { [weak self] in self?.refresh() }
+        settings.onChanged = { [weak self] in
+            guard let self else { return }
+            self.tempSettings = TempControlSettings.load()
+            self.refresh()
+        }
         settings.onUninstall = { [weak self] in self?.confirmUninstall() }
         settings.onTutorial = { [weak self] in self?.showTutorial() }
 
@@ -1413,10 +1611,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.allDrives = drives
                     self.store.seedIfNeeded(from: drives)
                 }
+                // 温控模式：按当前温度与曲线计算目标转速
+                if self.tempControlEnabled {
+                    let t = temperatureForSource(self.sensors, source: self.tempSettings.source)
+                    self.tempReading = t
+                    let lo = self.fan?.min ?? kFanMinDefault
+                    let hi = self.fan?.max ?? kFanMaxDefault
+                    self.tempTargetRPM = t.map { rpmForTemperature($0, settings: self.tempSettings, min: lo, max: hi) } ?? lo
+                } else {
+                    self.tempReading = nil
+                    self.tempTargetRPM = nil
+                }
                 // 只有"用户明确要手动"或"启动时本来就是手动"才维持手动；
                 // 选择自动时绝不写手动，否则会把自动顶回手动。
                 if self.helper.installed, let f = self.fan {
-                    if self.userMode == "manual" {
+                    if self.tempControlEnabled, let target = self.tempTargetRPM {
+                        self.helper.heartbeat(target)
+                    } else if self.userMode == "manual" {
                         self.helper.heartbeat(self.userRPM)
                     } else if self.userMode == nil, self.stableMode == "manual" {
                         self.helper.heartbeat(f.target > 0 ? f.target : f.rpm)
@@ -1440,11 +1651,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let sm = stableMode { displayFan?.mode = sm }
         panel.update(fan: displayFan, temps: temps, sensors: sensors, drives: shown,
                      displayRPM: displayRPMValue, warning: warnUntracked,
+                     tempControlActive: tempControlEnabled && helper.installed,
+                     tempSourceName: tempSourceName(tempSettings.source),
+                     tempReading: tempReading,
+                     tempTargetRPM: tempTargetRPM,
                      helperInstalled: helper.installed, helperRunning: helper.running,
                      helperNeedsUpdate: helper.needsUpdate,
                      overrideManualRPM: manualRPM, overrideAuto: autoMode)
         if let sw = sensorWindow, sw.window?.isVisible == true {
             sw.update(fan: displayFan, actualRPM: displayRPMValue, sensors, drives: shown)
+        }
+    }
+
+    private func enableTempControl() {
+        tempControlEnabled = true
+        UserDefaults.standard.set(true, forKey: "tempControlEnabled")
+        userMode = nil
+        refresh()
+    }
+
+    private func disableTempControl() {
+        if tempControlEnabled {
+            tempControlEnabled = false
+            UserDefaults.standard.set(false, forKey: "tempControlEnabled")
         }
     }
 
@@ -1641,6 +1870,27 @@ func dumpMode() -> Never {
         print("硬盘: \(d.name) \(d.tempText) · \(gb(d.usedAll)) / \(gb(d.totalAll)) GB · \(d.healthText) [\(d.id)]")
     }
     exit(0)
+}
+
+if CommandLine.arguments.contains("--temptest") {
+    var snap = SensorSnapshot()
+    snap.readings = [
+        SensorReading(key: "Tp01", name: "P-core 1", group: "CPU 性能核", value: 60),
+        SensorReading(key: "Te05", name: "E-core 1", group: "CPU 能效核", value: 50),
+        SensorReading(key: "Tg0K", name: "GPU 3", group: "GPU", value: 70),
+        SensorReading(key: "Tm0p", name: "Memory 1", group: "内存", value: 40),
+    ]
+    let avg = temperatureForSource(snap, source: "avg") ?? -1
+    let mx = temperatureForSource(snap, source: "max") ?? -1
+    let ts = TempControlSettings(source: "avg", startTemp: 55, fullTemp: 85)
+    let r1 = rpmForTemperature(50, settings: ts, min: 1000, max: 4900)
+    let r2 = rpmForTemperature(55, settings: ts, min: 1000, max: 4900)
+    let r3 = rpmForTemperature(70, settings: ts, min: 1000, max: 4900)
+    let r4 = rpmForTemperature(85, settings: ts, min: 1000, max: 4900)
+    print("avg=\(avg) max=\(mx) rpm=\(Int(r1)),\(Int(r2)),\(Int(r3)),\(Int(r4))")
+    let ok = avg == 55 && mx == 70 && Int(r1) == 1000 && Int(r2) == 1000 && Int(r3) == 2950 && Int(r4) == 4900
+    print("RESULT: \(ok ? "PASS" : "FAIL")")
+    exit(ok ? 0 : 1)
 }
 
 if CommandLine.arguments.contains("--selftest") {
