@@ -9,9 +9,14 @@ macOS 菜单栏小工具：**主数值是 Mac 风扇转速**，点开是滑块�
 ## 下载安装
 
 1. 打开 [Releases](../../releases) 下载最新的 `FanGuard-x.y.z.dmg`
-2. 双击挂载，把 `FanGuard.app` 拖进 Applications
+2. 双击挂载，**推荐直接双击 `一键安装 FanGuard.command`**：
+   - 自动检测并覆盖 `/Applications` 里的旧版 `FanGuard.app`（也会清理旧名称 `DiskGuard.app`）
+   - 若已安装旧版风扇助手，自动更新（会提示一次管理员密码）
+   - 自动清除隔离属性并打开新版
 3. 首次打开若被 Gatekeeper 拦截：右键 → 打开，或到「系统设置 → 隐私与安全性 → 仍要打开」
 4. 首次调速会要求安装一次风扇助手（管理员密码，只需一次）
+
+> 不想用脚本？也可以把 `FanGuard.app` 拖进 Applications（旧版本会被替换）。
 
 > App 为 ad-hoc 签名、未做 Apple 公证，因此首次打开需要手动放行。
 
