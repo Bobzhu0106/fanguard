@@ -8,10 +8,10 @@ rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "→ 编译 fanctl..."
-clang -O2 -mmacosx-version-min=13.0 -framework IOKit -framework CoreFoundation -o build/fanctl fanctl.c
+clang -O2 -mmacosx-version-min=26.0 -framework IOKit -framework CoreFoundation -o build/fanctl fanctl.c
 
 echo "→ 编译 Swift..."
-swiftc -O -swift-version 5 -target arm64-apple-macos13.0 -framework Cocoa \
+swiftc -O -swift-version 5 -target arm64-apple-macos26.0 -framework Cocoa \
     -o "$APP/Contents/MacOS/FanGuard" main.swift
 
 cp build/fanctl "$APP/Contents/Resources/fanctl"

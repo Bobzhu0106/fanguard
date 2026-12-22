@@ -139,9 +139,23 @@ if [ -f "$LOGIN_PLIST" ] && grep -q 'DiskGuard.app' "$LOGIN_PLIST" 2>/dev/null; 
 fi
 
 # ---------- 6. 打开新版 ----------
+# 刷新 LaunchServices 登记，避免旧的“不兼容”记录残留
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -x "$LSREG" ]; then "$LSREG" -f "$DEST_APP" >/dev/null 2>&1 || true; fi
+xattr -cr "$DEST_APP" 2>/dev/null || true
+
 printf '\n'
 ok "安装完成！正在打开 FanGuard…"
-open "$DEST_APP" 2>/dev/null || warn "没能自动打开，请手动打开 /Applications/FanGuard.app"
+if ! open "$DEST_APP"; then
+  warn "系统没能打开 FanGuard（上面有系统给的错误）。"
+fi
+sleep 2
+if pgrep -f '/Applications/FanGuard.app/Contents/MacOS/FanGuard' >/dev/null 2>&1; then
+  ok "FanGuard 已在运行（看屏幕右上角菜单栏）"
+else
+  warn "没有检测到 FanGuard 进程，可能是启动后立即退出。"
+  warn "请把 ~/Library/Logs/FanGuard.log 和 FanGuard-crash.log 的最后几行发给开发者。"
+fi
 printf '\n  这个窗口可以关闭了（按任意键）。\n'
 read -n 1 -s -r
 echo

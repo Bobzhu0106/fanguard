@@ -1405,7 +1405,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var pendingCount = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        logLine("didFinishLaunching: 开始")
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        logLine("didFinishLaunching: statusItem 已建")
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "fan", accessibilityDescription: "风扇")
             button.imagePosition = .imageLeading
@@ -1416,8 +1418,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.sendAction(on: [.leftMouseUp])
         }
 
+        logLine("didFinishLaunching: 准备 panel")
         panel = FanPanelVC()
         _ = panel.view
+        logLine("didFinishLaunching: panel 已建")
         panel.onSlider = { [weak self] rpm in
             guard let self, self.helper.installed, let fan = self.fan else { return }
             self.disableTempControl()
@@ -1853,6 +1857,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 }
 
+
+// MARK: - 启动诊断与崩溃日志
+
+func crashLog(_ msg: String) {
+    let line = "[\(ISO8601DateFormatter().string(from: Date()))] CRASH: \(msg)\n"
+    let path = NSHomeDirectory() + "/Library/Logs/FanGuard-crash.log"
+    if let fh = FileHandle(forWritingAtPath: path) {
+        fh.seekToEndOfFile(); fh.write(line.data(using: .utf8)!); try? fh.close()
+    } else {
+        try? line.data(using: .utf8)!.write(to: URL(fileURLWithPath: path))
+    }
+}
+
+func installCrashLogger() {
+    NSSetUncaughtExceptionHandler { e in
+        crashLog("exception \(e.name.rawValue): \(e.reason ?? "")\n\(e.callStackSymbols.prefix(20).joined(separator: "\n"))")
+    }
+    signal(SIGSEGV) { _ in crashLog("SIGSEGV"); exit(139) }
+    signal(SIGABRT) { _ in crashLog("SIGABRT"); exit(134) }
+    signal(SIGILL)  { _ in crashLog("SIGILL"); exit(132) }
+    signal(SIGTRAP) { _ in crashLog("SIGTRAP"); exit(133) }
+    signal(SIGBUS)  { _ in crashLog("SIGBUS"); exit(135) }
+}
+
 // MARK: - 入口
 
 func dumpMode() -> Never {
@@ -1904,8 +1932,12 @@ if CommandLine.arguments.contains("--dump") {
     dumpMode()
 }
 
+installCrashLogger()
+logLine("main: \(ProcessInfo.processInfo.operatingSystemVersionString) · \(Bundle.main.bundlePath)")
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
+logLine("main: 即将 app.run()")
 app.run()
+logLine("main: app.run() 结束")
