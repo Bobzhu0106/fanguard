@@ -1417,7 +1417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         panel = FanPanelVC()
-        panel.loadViewIfNeeded()
+        _ = panel.view
         panel.onSlider = { [weak self] rpm in
             guard let self, self.helper.installed, let fan = self.fan else { return }
             self.disableTempControl()
