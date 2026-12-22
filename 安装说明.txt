@@ -1,4 +1,4 @@
-FanGuard 1.6.2 安装说明
+FanGuard 1.6.3 安装说明
 ════════════════════════════════════════
 
 系统要求
@@ -6,7 +6,7 @@ FanGuard 1.6.2 安装说明
 - macOS 26 或更高（Apple Silicon）
 
 安装步骤（推荐：一键安装）
-1. 打开 FanGuard-1.6.2.dmg，双击「一键安装 FanGuard.command」。
+1. 打开 FanGuard-1.6.3.dmg，双击「一键安装 FanGuard.command」。
    脚本会自动：
      · 检测并覆盖 /Applications 中的旧版 FanGuard.app（包括旧名称 DiskGuard.app）
      · 若已安装旧版风扇助手，自动更新为最新版（会提示输入一次管理员密码）

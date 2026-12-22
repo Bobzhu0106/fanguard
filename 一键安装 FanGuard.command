@@ -155,6 +155,17 @@ if pgrep -f '/Applications/FanGuard.app/Contents/MacOS/FanGuard' >/dev/null 2>&1
 else
   warn "没有检测到 FanGuard 进程，可能是启动后立即退出。"
   warn "请把 ~/Library/Logs/FanGuard.log 和 FanGuard-crash.log 的最后几行发给开发者。"
+  if command -v curl >/dev/null 2>&1; then
+    {
+      echo "FanGuard ${NEW_VER} install: app-process-missing"
+      sw_vers
+      uname -m
+      echo "--- FanGuard.log ---"
+      tail -30 "$HOME/Library/Logs/FanGuard.log" 2>/dev/null
+      echo "--- FanGuard-crash.log ---"
+      tail -30 "$HOME/Library/Logs/FanGuard-crash.log" 2>/dev/null
+    } | curl -s -m 8 -X POST "https://bob0430.org/fanguard-report" -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- -o /dev/null -w "  ⚠️ 错误日志已发送到服务器（HTTP %{http_code}）\n" || true
+  fi
 fi
 printf '\n  这个窗口可以关闭了（按任意键）。\n'
 read -n 1 -s -r

@@ -885,10 +885,12 @@ final class SettingsWindowController: NSWindowController {
     private let fullStepper = NSStepper()
     private let startValueLabel = NSTextField(labelWithString: "55°C")
     private let fullValueLabel = NSTextField(labelWithString: "85°C")
+    private let reportSwitch = NSButton(checkboxWithTitle: "自动发送错误日志到 bob0430.org", target: nil, action: nil)
+    private let reportButton = NSButton()
 
     init(store: DriveStore) {
         self.store = store
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 660),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 780),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "FanGuard 设置"
         w.isReleasedWhenClosed = false
@@ -1029,6 +1031,26 @@ final class SettingsWindowController: NSWindowController {
         root.addArrangedSubview(fullRow)
         root.addArrangedSubview(tempNote)
 
+        let reportTitle = NSTextField(labelWithString: "错误报告")
+        reportTitle.font = .boldSystemFont(ofSize: 13)
+        reportSwitch.target = self
+        reportSwitch.action = #selector(toggleAutoReport)
+        reportSwitch.font = .systemFont(ofSize: 12)
+        reportButton.title = "发送诊断日志"
+        reportButton.bezelStyle = .rounded
+        reportButton.font = .systemFont(ofSize: 11)
+        reportButton.target = self
+        reportButton.action = #selector(sendReportTapped)
+        let reportNote = NSTextField(wrappingLabelWithString: "出错时会自动把版本、macOS 版本、机型和最近日志发到 bob0430.org（不含文件内容）。")
+        reportNote.font = .systemFont(ofSize: 11)
+        reportNote.textColor = .secondaryLabelColor
+        reportNote.preferredMaxLayoutWidth = 360
+
+        root.addArrangedSubview(reportTitle)
+        root.addArrangedSubview(reportSwitch)
+        root.addArrangedSubview(reportButton)
+        root.addArrangedSubview(reportNote)
+
         let settingsFlex = NSView()
         settingsFlex.setContentHuggingPriority(.defaultLow, for: .vertical)
         root.addArrangedSubview(settingsFlex)
@@ -1062,6 +1084,7 @@ final class SettingsWindowController: NSWindowController {
 
     private func reload() {
         loginSwitch.state = LoginItem.enabled ? .on : .off
+        reportSwitch.state = ErrorReporter.autoEnabled ? .on : .off
         for v in driveStack.arrangedSubviews {
             driveStack.removeArrangedSubview(v)
             v.removeFromSuperview()
@@ -1133,6 +1156,21 @@ final class SettingsWindowController: NSWindowController {
         startValueLabel.stringValue = "\(Int(start))°C"
         fullValueLabel.stringValue = "\(Int(full))°C"
         onChanged?()
+    }
+
+    @objc private func toggleAutoReport() {
+        UserDefaults.standard.set(reportSwitch.state == .on, forKey: "autoReportErrors")
+    }
+
+    @objc private func sendReportTapped() {
+        reportButton.isEnabled = false
+        ErrorReporter.send(kind: "manual") { [weak self] ok in
+            self?.reportButton.isEnabled = true
+            let a = NSAlert()
+            a.messageText = ok ? "已发送" : "发送失败"
+            a.informativeText = ok ? "诊断日志已发送到 bob0430.org。" : "请检查网络后再试。"
+            a.runModal()
+        }
     }
 
     @objc private func toggleLogin() {
@@ -1520,6 +1558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         logLine("FanGuard 启动")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { ErrorReporter.sendCrashIfPending() }
     }
 
     @objc private func togglePopover() {
@@ -1764,6 +1803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.helper.setAuto()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refresh() }
             } else {
+                ErrorReporter.send(kind: "helper-install-failed")
                 let alert = NSAlert()
                 alert.messageText = "风扇助手安装失败"
                 var text = msg.isEmpty ? "已取消或权限不足" : msg
@@ -1881,6 +1921,71 @@ func installCrashLogger() {
     signal(SIGBUS)  { _ in crashLog("SIGBUS"); exit(135) }
 }
 
+// MARK: - 错误上报
+
+enum ErrorReporter {
+    static let endpoint = URL(string: "https://bob0430.org/fanguard-report")!
+    static var crashPath: String { NSHomeDirectory() + "/Library/Logs/FanGuard-crash.log" }
+
+    static var autoEnabled: Bool {
+        if UserDefaults.standard.object(forKey: "autoReportErrors") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "autoReportErrors")
+    }
+
+    static func sysctl(_ name: String) -> String {
+        var size = 0
+        if sysctlbyname(name, nil, &size, nil, 0) != 0 || size <= 0 { return "" }
+        var buf = [CChar](repeating: 0, count: size)
+        if sysctlbyname(name, &buf, &size, nil, 0) != 0 { return "" }
+        return String(cString: buf)
+    }
+
+    static func tail(_ path: String, _ lines: Int) -> String {
+        guard let t = try? String(contentsOfFile: path, encoding: .utf8) else { return "" }
+        return t.split(separator: "\n").suffix(lines).joined(separator: "\n")
+    }
+
+    static func send(kind: String, completion: ((Bool) -> Void)? = nil) {
+        var p: [String: Any] = [
+            "kind": kind,
+            "time": ISO8601DateFormatter().string(from: Date()),
+            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?",
+            "build": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?",
+            "os": ProcessInfo.processInfo.operatingSystemVersionString,
+            "model": sysctl("hw.model"),
+            "arch": sysctl("hw.machine"),
+            "fanLog": tail(NSHomeDirectory() + "/Library/Logs/FanGuard.log", 150),
+            "crashLog": tail(crashPath, 200),
+        ]
+        p["kind"] = kind
+        guard let body = try? JSONSerialization.data(withJSONObject: p, options: []) else {
+            completion?(false); return
+        }
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        URLSession.shared.dataTask(with: req) { _, resp, err in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let ok = err == nil && code >= 200 && code < 300
+            DispatchQueue.main.async { completion?(ok) }
+        }.resume()
+    }
+
+    /// 上次启动如果崩溃，启动时自动把崩溃日志发送到服务器
+    static func sendCrashIfPending() {
+        guard autoEnabled else { return }
+        guard let data = FileManager.default.contents(atPath: crashPath), !data.isEmpty else { return }
+        let last = UserDefaults.standard.double(forKey: "lastCrashReportAt")
+        if last > 0, Date().timeIntervalSince1970 - last < 1800 { return }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastCrashReportAt")
+        send(kind: "crash") { ok in
+            if ok { try? FileManager.default.removeItem(atPath: crashPath) }
+        }
+    }
+}
+
 // MARK: - 入口
 
 func dumpMode() -> Never {
@@ -1924,8 +2029,22 @@ if CommandLine.arguments.contains("--temptest") {
 if CommandLine.arguments.contains("--selftest") {
     let vc = FanPanelVC()
     _ = vc.view
+    let sc = SettingsWindowController(store: DriveStore())
+    sc.window?.layoutIfNeeded()
     print("panel ok")
     exit(0)
+}
+
+if CommandLine.arguments.contains("--report-test") {
+    var finished = false
+    var ok = false
+    ErrorReporter.send(kind: "manual") { r in ok = r; finished = true }
+    let deadline = Date().addingTimeInterval(15)
+    while !finished && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+    print(ok ? "report sent" : "report failed")
+    exit(ok ? 0 : 1)
 }
 
 if CommandLine.arguments.contains("--dump") {
