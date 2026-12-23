@@ -1558,6 +1558,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         logLine("FanGuard 启动")
+        ErrorReporter.heartbeat()
+        _ = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in ErrorReporter.heartbeat() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { ErrorReporter.sendCrashIfPending() }
     }
 
@@ -1924,7 +1926,7 @@ func installCrashLogger() {
 // MARK: - 错误上报
 
 enum ErrorReporter {
-    static let endpoint = URL(string: "https://bob0430.org/fanguard-report")!
+    static let endpoint = URL(string: "https://bob0430.org/api/error-report")!
     static var crashPath: String { NSHomeDirectory() + "/Library/Logs/FanGuard-crash.log" }
 
     static var autoEnabled: Bool {
@@ -1945,32 +1947,62 @@ enum ErrorReporter {
         return t.split(separator: "\n").suffix(lines).joined(separator: "\n")
     }
 
-    static func send(kind: String, completion: ((Bool) -> Void)? = nil) {
-        var p: [String: Any] = [
-            "kind": kind,
-            "time": ISO8601DateFormatter().string(from: Date()),
-            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?",
-            "build": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?",
-            "os": ProcessInfo.processInfo.operatingSystemVersionString,
-            "model": sysctl("hw.model"),
-            "arch": sysctl("hw.machine"),
-            "fanLog": tail(NSHomeDirectory() + "/Library/Logs/FanGuard.log", 150),
-            "crashLog": tail(crashPath, 200),
-        ]
-        p["kind"] = kind
-        guard let body = try? JSONSerialization.data(withJSONObject: p, options: []) else {
+    static func post(_ payload: [String: Any], completion: ((Bool) -> Void)? = nil) {
+        guard let body = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
             completion?(false); return
         }
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
         req.timeoutInterval = 15
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/plain;charset=UTF-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
         URLSession.shared.dataTask(with: req) { _, resp, err in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let ok = err == nil && code >= 200 && code < 300
             DispatchQueue.main.async { completion?(ok) }
         }.resume()
+    }
+
+    static func heartbeat() {
+        guard autoEnabled else { return }
+        post(["kind": "ping", "project": "fanguard", "page": "app"])
+    }
+
+    static func send(kind: String, completion: ((Bool) -> Void)? = nil) {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        let model = sysctl("hw.model")
+        let arch = sysctl("hw.machine")
+        var diagnostic: [String: Any] = [
+            "kind": kind,
+            "time": ISO8601DateFormatter().string(from: Date()),
+            "appVersion": version,
+            "build": build,
+            "os": os,
+            "model": model,
+            "arch": arch,
+            "fanLog": tail(NSHomeDirectory() + "/Library/Logs/FanGuard.log", 150),
+            "crashLog": tail(crashPath, 200),
+        ]
+        diagnostic["kind"] = kind
+        guard let body = try? JSONSerialization.data(withJSONObject: diagnostic, options: [.prettyPrinted, .sortedKeys]),
+              let code = String(data: body, encoding: .utf8) else {
+            completion?(false); return
+        }
+        let titles = [
+            "crash": "FanGuard 崩溃",
+            "helper-install-failed": "FanGuard 安装风扇助手失败",
+            "manual": "FanGuard 手动诊断",
+        ]
+        post([
+            "kind": "error",
+            "project": "fanguard",
+            "title": titles[kind] ?? "FanGuard 诊断 · \(kind)",
+            "code": String(code.prefix(40000)),
+            "context": "FanGuard \(version) (build \(build)) · \(os) · \(model) · \(arch)",
+            "source": "自动上报 · FanGuard \(version) · \(kind)",
+        ], completion: completion)
     }
 
     /// 上次启动如果崩溃，启动时自动把崩溃日志发送到服务器
