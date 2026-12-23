@@ -7,6 +7,7 @@
 import Cocoa
 import Darwin
 import Foundation
+import CryptoKit
 
 // MARK: - 常量
 
@@ -876,6 +877,7 @@ final class SettingsWindowController: NSWindowController {
     var onChanged: (() -> Void)?
     var onUninstall: (() -> Void)?
     var onTutorial: (() -> Void)?
+    var onCheckUpdate: (() -> Void)?
 
     private let loginSwitch = NSSwitch()
     private let driveStack = NSStackView()
@@ -887,10 +889,12 @@ final class SettingsWindowController: NSWindowController {
     private let fullValueLabel = NSTextField(labelWithString: "85°C")
     private let reportSwitch = NSButton(checkboxWithTitle: "自动发送错误日志到 bob0430.org", target: nil, action: nil)
     private let reportButton = NSButton()
+    private let updateButton = NSButton()
+    private let autoUpdateSwitch = NSButton(checkboxWithTitle: "启动时自动检查更新", target: nil, action: nil)
 
     init(store: DriveStore) {
         self.store = store
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 780),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 840),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "FanGuard 设置"
         w.isReleasedWhenClosed = false
@@ -1072,6 +1076,17 @@ final class SettingsWindowController: NSWindowController {
         versionLabel.font = .systemFont(ofSize: 11)
         versionLabel.textColor = .tertiaryLabelColor
         root.addArrangedSubview(versionLabel)
+
+        autoUpdateSwitch.target = self
+        autoUpdateSwitch.action = #selector(toggleAutoUpdate)
+        autoUpdateSwitch.font = .systemFont(ofSize: 12)
+        updateButton.title = "检查更新…"
+        updateButton.bezelStyle = .rounded
+        updateButton.font = .systemFont(ofSize: 11)
+        updateButton.target = self
+        updateButton.action = #selector(checkUpdateTapped)
+        root.addArrangedSubview(autoUpdateSwitch)
+        root.addArrangedSubview(updateButton)
     }
 
     func present(connected: [DriveInfo]) {
@@ -1085,6 +1100,7 @@ final class SettingsWindowController: NSWindowController {
     private func reload() {
         loginSwitch.state = LoginItem.enabled ? .on : .off
         reportSwitch.state = ErrorReporter.autoEnabled ? .on : .off
+        autoUpdateSwitch.state = autoCheckUpdatesEnabled ? .on : .off
         for v in driveStack.arrangedSubviews {
             driveStack.removeArrangedSubview(v)
             v.removeFromSuperview()
@@ -1157,6 +1173,12 @@ final class SettingsWindowController: NSWindowController {
         fullValueLabel.stringValue = "\(Int(full))°C"
         onChanged?()
     }
+
+    @objc private func toggleAutoUpdate() {
+        UserDefaults.standard.set(autoUpdateSwitch.state == .on, forKey: "autoCheckUpdates")
+    }
+
+    @objc private func checkUpdateTapped() { onCheckUpdate?() }
 
     @objc private func toggleAutoReport() {
         UserDefaults.standard.set(reportSwitch.state == .on, forKey: "autoReportErrors")
@@ -1423,6 +1445,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var sensorWindow: SensorWindowController?
     private var allDrives: [DriveInfo] = []
     private var tick = 0
+    private var updateWindow: UpdateProgressWindowController?
+    private var updateInProgress = false
     private var refreshing = false
 
     private var userMode: String?
@@ -1453,7 +1477,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
             button.target = self
             button.action = #selector(togglePopover)
-            button.sendAction(on: [.leftMouseUp])
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
         logLine("didFinishLaunching: 准备 panel")
@@ -1514,6 +1538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         settings.onUninstall = { [weak self] in self?.confirmUninstall() }
         settings.onTutorial = { [weak self] in self?.showTutorial() }
+        settings.onCheckUpdate = { [weak self] in self?.checkForUpdates(manual: true) }
 
         popover = NSPopover()
         popover.behavior = .transient
@@ -1561,10 +1586,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ErrorReporter.heartbeat()
         _ = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in ErrorReporter.heartbeat() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { ErrorReporter.sendCrashIfPending() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.consumeUpdateResult() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+            guard let self else { return }
+            if autoCheckUpdatesEnabled { self.checkForUpdates(manual: false) }
+        }
     }
 
     @objc private func togglePopover() {
         guard let button = statusItem.button else { return }
+        if NSApp.currentEvent?.type == .rightMouseUp { showStatusMenu(); return }
         if popover.isShown {
             popover.performClose(nil)
         } else {
@@ -1893,6 +1924,153 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    // MARK: - 检查更新 / 软件内更新
+
+    func checkForUpdates(manual: Bool) {
+        if updateInProgress { return }
+        UpdateChecker.check { [weak self] outcome in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch outcome {
+                case .upToDate:
+                    if manual {
+                        NSApp.activate(ignoringOtherApps: true)
+                        let a = NSAlert()
+                        a.messageText = "已是最新版本"
+                        a.informativeText = "当前版本 FanGuard \(UpdateChecker.currentVersion) 已是最新。"
+                        a.runModal()
+                    }
+                case .available(let m):
+                    self.promptUpdate(m)
+                case .failure(let msg):
+                    logLine("检查更新失败：\(msg)")
+                    if manual {
+                        NSApp.activate(ignoringOtherApps: true)
+                        let a = NSAlert()
+                        a.messageText = "检查更新失败"
+                        a.informativeText = msg
+                        a.runModal()
+                    }
+                }
+            }
+        }
+    }
+
+    private func promptUpdate(_ m: UpdateManifest) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "发现新版本 FanGuard \(m.version)"
+        var text = "更新说明：\n"
+        if let notes = m.notes, !notes.isEmpty { text += notes.map { "• \($0)" }.joined(separator: "\n") } else { text += "（无更新说明）" }
+        if let d = m.date { text += "\n\n发布日期：\(d)" }
+        a.informativeText = text
+        a.alertStyle = .informational
+        a.addButton(withTitle: "立即更新")
+        a.addButton(withTitle: "稍后")
+        if a.runModal() == .alertFirstButtonReturn { self.startUpdate(m) }
+    }
+
+    private func startUpdate(_ m: UpdateManifest) {
+        if updateInProgress { return }
+        updateInProgress = true
+        let w = UpdateProgressWindowController()
+        updateWindow = w
+        w.setText("正在下载 FanGuard \(m.version)…")
+        w.showWindow(nil)
+        w.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        logLine("开始更新 \(UpdateChecker.currentVersion) → \(m.version)")
+
+        guard let url = URL(string: m.url), url.scheme == "https" else {
+            self.updateFailed("更新地址无效"); return
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 60
+        URLSession.shared.dataTask(with: request) { [weak self] data, resp, err in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let err = err { self.updateFailed("下载失败：\(err.localizedDescription)"); return }
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      let data = data, !data.isEmpty else {
+                    self.updateFailed("下载失败：服务器没有返回文件"); return
+                }
+                let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                guard digest.lowercased() == m.sha256.lowercased() else {
+                    self.updateFailed("更新包 SHA-256 校验失败，已保留当前版本。"); return
+                }
+                do {
+                    let cache = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches/FanGuardUpdate", isDirectory: true)
+                    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+                    let dmg = cache.appendingPathComponent("FanGuard-\(m.version).dmg")
+                    try data.write(to: dmg, options: .atomic)
+                    self.prepareInstall(m, dmgURL: dmg)
+                } catch {
+                    self.updateFailed("保存更新包失败：\(error.localizedDescription)")
+                }
+            }
+        }.resume()
+    }
+
+    private func prepareInstall(_ m: UpdateManifest, dmgURL: URL) {
+        updateWindow?.setText("正在准备更新…")
+        helper.setAuto()
+        logLine("风扇 -> 自动（更新前）")
+        do {
+            try launchUpdateHelperScript(dmgPath: dmgURL.path, version: m.version, parentPid: getpid())
+        } catch {
+            self.updateFailed("无法启动更新助手：\(error.localizedDescription)")
+            return
+        }
+        logLine("更新助手已启动，准备退出 FanGuard")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { NSApp.terminate(nil) }
+    }
+
+    private func updateFailed(_ msg: String) {
+        updateInProgress = false
+        updateWindow?.close()
+        updateWindow = nil
+        logLine("更新失败：\(msg)")
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "更新失败"
+        a.informativeText = "\(msg)\n\n已保留当前版本 FanGuard \(UpdateChecker.currentVersion)。"
+        a.runModal()
+    }
+
+    private func consumeUpdateResult() {
+        let path = NSHomeDirectory() + "/Library/Logs/FanGuard-update-result.txt"
+        guard let txt = try? String(contentsOfFile: path, encoding: .utf8) else { return }
+        try? FileManager.default.removeItem(atPath: path)
+        let lines = txt.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        if lines.first?.hasPrefix("error") == true {
+            let msg = lines.dropFirst().joined(separator: "\n")
+            NSApp.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = "更新失败"
+            a.informativeText = msg + "\n\n已恢复旧版本 FanGuard \(UpdateChecker.currentVersion)。"
+            a.runModal()
+        } else if lines.first?.hasPrefix("ok") == true {
+            if lines.count > 1 { logLine("已更新到 FanGuard \(lines[1])") }
+        }
+    }
+
+    @objc private func checkUpdatesFromMenu() { checkForUpdates(manual: true) }
+    @objc private func openSettingsFromMenu() { settings.present(connected: allDrives) }
+    @objc private func quitFromMenu() { helper.setAuto(); NSApp.terminate(nil) }
+
+    private func showStatusMenu() {
+        guard let button = statusItem.button else { return }
+        let menu = NSMenu()
+        let u = menu.addItem(withTitle: "检查更新…", action: #selector(checkUpdatesFromMenu), keyEquivalent: "")
+        u.target = self
+        menu.addItem(NSMenuItem.separator())
+        let s = menu.addItem(withTitle: "设置…", action: #selector(openSettingsFromMenu), keyEquivalent: "")
+        s.target = self
+        let q = menu.addItem(withTitle: "退出 FanGuard", action: #selector(quitFromMenu), keyEquivalent: "")
+        q.target = self
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         if helper.installed { helper.setAuto() }
         logLine("FanGuard 退出")
@@ -2018,6 +2196,188 @@ enum ErrorReporter {
     }
 }
 
+
+// MARK: - 软件内更新
+
+struct UpdateManifest: Decodable {
+    let version: String
+    let url: String
+    let sha256: String
+    let notes: [String]?
+    let date: String?
+    let build: String?
+    let size: Int?
+    let page: String?
+}
+
+enum UpdateCheckOutcome {
+    case upToDate(String)
+    case available(UpdateManifest)
+    case failure(String)
+}
+
+var autoCheckUpdatesEnabled: Bool {
+    if UserDefaults.standard.object(forKey: "autoCheckUpdates") == nil { return true }
+    return UserDefaults.standard.bool(forKey: "autoCheckUpdates")
+}
+
+func fanGuardVersionCompare(_ a: String, _ b: String) -> Int {
+    let pa = a.split(separator: ".").map { Int($0) ?? 0 }
+    let pb = b.split(separator: ".").map { Int($0) ?? 0 }
+    let n = max(pa.count, pb.count)
+    for i in 0..<n {
+        let x = i < pa.count ? pa[i] : 0
+        let y = i < pb.count ? pb[i] : 0
+        if x != y { return x < y ? -1 : 1 }
+    }
+    return 0
+}
+
+enum UpdateChecker {
+    static let manifestURL = URL(string: "https://bob0430.org/plugins/data/fanguard-update.json")!
+    static var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    }
+
+    static func check(_ completion: @escaping (UpdateCheckOutcome) -> Void) {
+        var req = URLRequest(url: manifestURL)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 15
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            if let err = err {
+                completion(.failure("网络错误：\(err.localizedDescription)")); return
+            }
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let data = data else {
+                completion(.failure("服务器返回异常")); return
+            }
+            do {
+                let m = try JSONDecoder().decode(UpdateManifest.self, from: data)
+                if fanGuardVersionCompare(m.version, currentVersion) > 0 {
+                    completion(.available(m))
+                } else {
+                    completion(.upToDate(currentVersion))
+                }
+            } catch {
+                completion(.failure("更新清单解析失败：\(error.localizedDescription)"))
+            }
+        }.resume()
+    }
+}
+
+final class UpdateProgressWindowController: NSWindowController {
+    private let label = NSTextField(labelWithString: "正在检查更新…")
+    private let spinner = NSProgressIndicator()
+
+    init() {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 110),
+                         styleMask: [.titled], backing: .buffered, defer: false)
+        w.title = "FanGuard 更新"
+        w.isReleasedWhenClosed = false
+        w.center()
+        super.init(window: w)
+        guard let content = w.contentView else { return }
+        label.font = .systemFont(ofSize: 13)
+        label.alignment = .center
+        label.frame = NSRect(x: 16, y: 62, width: 328, height: 22)
+        label.autoresizingMask = [.width]
+        spinner.style = .spinning
+        spinner.controlSize = .regular
+        spinner.frame = NSRect(x: 164, y: 16, width: 32, height: 32)
+        spinner.startAnimation(nil)
+        content.addSubview(label)
+        content.addSubview(spinner)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setText(_ s: String) { label.stringValue = s }
+}
+
+/// 下载、校验通过后由独立脚本在 App 退出后完成替换；任一步失败都会恢复旧版。
+let fanGuardUpdateHelperScript = #"""
+#!/bin/bash
+set -u
+
+DMG="${1:-}"
+NEWVER="${2:-}"
+OLDPID="${3:-0}"
+APP="/Applications/FanGuard.app"
+LOG="$HOME/Library/Logs/FanGuard-update.log"
+RESULT="$HOME/Library/Logs/FanGuard-update-result.txt"
+
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null; }
+
+MNT=""; STG=""; BAK=""
+detach_mnt() { if [ -n "$MNT" ] && [ -d "$MNT" ]; then hdiutil detach "$MNT" -quiet -force >/dev/null 2>&1 || true; fi }
+
+fail() {
+  log "FAIL: $1"
+  if [ -n "$BAK" ] && [ -d "$BAK" ] && [ ! -d "$APP" ]; then mv "$BAK" "$APP" 2>/dev/null || true; fi
+  if [ -n "$STG" ] && [ -d "$STG" ]; then rm -rf "$STG" 2>/dev/null || true; fi
+  detach_mnt
+  printf 'error\n%s\n' "$1" > "$RESULT"
+  [ -d "$APP" ] && open "$APP" >/dev/null 2>&1
+  exit 1
+}
+
+log "开始更新到 $NEWVER"
+[ -n "$DMG" ] && [ -f "$DMG" ] || fail "找不到更新包文件"
+if [ "$OLDPID" != "0" ]; then
+  for i in $(seq 1 100); do kill -0 "$OLDPID" 2>/dev/null || break; sleep 0.2; done
+fi
+sleep 0.4
+
+MNT="$(mktemp -d /tmp/fanguard-update-mnt.XXXXXX)" || fail "无法创建临时目录"
+if ! hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null 2>&1; then fail "无法挂载更新包"; fi
+[ -d "$MNT/FanGuard.app" ] || fail "更新包里没有 FanGuard.app"
+MVER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$MNT/FanGuard.app/Contents/Info.plist" 2>/dev/null || true)"
+if [ "$MVER" != "$NEWVER" ]; then fail "更新包版本不符（$MVER）"; fi
+
+STG="/Applications/.FanGuard.update.$$"
+rm -rf "$STG" 2>/dev/null || true
+if ! ditto "$MNT/FanGuard.app" "$STG" 2>/dev/null; then fail "复制新版到 Applications 失败（权限？）"; fi
+xattr -dr com.apple.quarantine "$STG" 2>/dev/null || true
+
+BAK="/Applications/.FanGuard.old.$$"
+if ! mv "$APP" "$BAK" 2>/dev/null; then fail "无法移开旧版（权限？）"; fi
+if ! mv "$STG" "$APP" 2>/dev/null; then fail "无法放入新版"; fi
+STG=""
+log "已替换为 $NEWVER"
+
+open "$APP" >/dev/null 2>&1 || true
+sleep 3
+if pgrep -f '/Applications/FanGuard.app/Contents/MacOS/FanGuard' >/dev/null 2>&1; then
+  rm -rf "$BAK" 2>/dev/null || true
+  BAK=""
+  detach_mnt
+  printf 'ok\n%s\n' "$NEWVER" > "$RESULT"
+  log "OK 更新完成"
+  exit 0
+fi
+
+rm -rf "$APP" 2>/dev/null || true
+if [ -d "$BAK" ]; then mv "$BAK" "$APP" 2>/dev/null || true; BAK=""; fi
+fail "新版本没有启动，已恢复旧版"
+"""#
+
+func launchUpdateHelperScript(dmgPath: String, version: String, parentPid: Int32) throws {
+    let cache = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches/FanGuardUpdate", isDirectory: true)
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+    let path = cache.appendingPathComponent("update-helper.sh")
+    try fanGuardUpdateHelperScript.write(to: path, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+    p.arguments = ["/bin/bash", path.path, dmgPath, version, String(parentPid)]
+    p.standardInput = FileHandle.nullDevice
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try p.run()
+}
+
+
 // MARK: - 入口
 
 func dumpMode() -> Never {
@@ -2085,6 +2445,76 @@ if CommandLine.arguments.contains("--dump") {
 
 installCrashLogger()
 logLine("main: \(ProcessInfo.processInfo.operatingSystemVersionString) · \(Bundle.main.bundlePath)")
+if CommandLine.arguments.contains("--update-version-test") {
+    let cases: [(String, String, Int)] = [
+        ("1.6.5", "1.6.4", 1), ("1.6.4", "1.6.4", 0), ("1.7", "1.6.9", 1),
+        ("1.6.10", "1.6.9", 1), ("1.6.4", "1.6.5", -1),
+    ]
+    var ok = true
+    for (a, b, want) in cases {
+        let got = fanGuardVersionCompare(a, b)
+        if got != want { ok = false; print("FAIL", a, b, got) }
+    }
+    print(ok ? "version compare PASS" : "version compare FAIL")
+    exit(ok ? 0 : 1)
+}
+
+if CommandLine.arguments.contains("--check-update") {
+    let sem = DispatchSemaphore(value: 0)
+    var outcome: UpdateCheckOutcome = .failure("timeout")
+    UpdateChecker.check { outcome = $0; sem.signal() }
+    _ = sem.wait(timeout: .now() + 20)
+    switch outcome {
+    case .upToDate(let v): print("up-to-date \(v)"); exit(0)
+    case .available(let m): print("available \(m.version) sha=\(m.sha256) url=\(m.url)"); exit(0)
+    case .failure(let e): print("check failed: \(e)"); exit(1)
+    }
+}
+
+if CommandLine.arguments.contains("--update-now") {
+    let sem = DispatchSemaphore(value: 0)
+    var outcome: UpdateCheckOutcome = .failure("timeout")
+    UpdateChecker.check { outcome = $0; sem.signal() }
+    if sem.wait(timeout: .now() + 20) == .timedOut { print("timeout"); exit(2) }
+    guard case .available(let m) = outcome else {
+        switch outcome {
+        case .upToDate(let v): print("up-to-date \(v)")
+        case .failure(let e): print("check failed: \(e)")
+        default: break
+        }
+        exit(0)
+    }
+    print("updating to \(m.version)…")
+    guard let url = URL(string: m.url) else { print("bad url"); exit(2) }
+    let sem2 = DispatchSemaphore(value: 0)
+    var got: Data?
+    var gerr: String?
+    URLSession.shared.dataTask(with: url) { d, r, e in
+        if let e = e { gerr = e.localizedDescription }
+        if let h = r as? HTTPURLResponse, h.statusCode != 200 { gerr = "HTTP \(h.statusCode)" }
+        got = d
+        sem2.signal()
+    }.resume()
+    if sem2.wait(timeout: .now() + 120) == .timedOut { print("download timeout"); exit(2) }
+    guard let data = got, gerr == nil, !data.isEmpty else { print("download failed: \(gerr ?? "no data")"); exit(2) }
+    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    guard digest.lowercased() == m.sha256.lowercased() else { print("sha mismatch"); exit(3) }
+    do {
+        let cache = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches/FanGuardUpdate", isDirectory: true)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let dmg = cache.appendingPathComponent("FanGuard-\(m.version).dmg")
+        try data.write(to: dmg, options: .atomic)
+        FanHelper().setAuto()
+        try launchUpdateHelperScript(dmgPath: dmg.path, version: m.version, parentPid: getpid())
+    } catch {
+        print("update failed: \(error)")
+        exit(4)
+    }
+    print("update helper started; exiting")
+    exit(0)
+}
+
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
