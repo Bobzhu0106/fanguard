@@ -1455,6 +1455,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var tempSettings = TempControlSettings.load()
     private var tempReading: Double?
     private var tempTargetRPM: Double?
+    private var smoothedReadings: [String: Double] = [:]
+    private var lastTempControlTemp: Double?
+    private var tempGoalRPM: Double?
     private var userTime = Date.distantPast
     private var mismatchSince: Date?
     private var displayRPMValue: Double = 0
@@ -1534,6 +1537,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         settings.onChanged = { [weak self] in
             guard let self else { return }
             self.tempSettings = TempControlSettings.load()
+            self.lastTempControlTemp = nil
+            self.tempGoalRPM = nil
             self.refresh()
         }
         settings.onUninstall = { [weak self] in self?.confirmUninstall() }
@@ -1682,7 +1687,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     }
                 }
                 if let temps = temps { self.temps = temps }
-                if let sensors = sensors { self.sensors = sensors }
+                if let sensors = sensors { self.sensors = self.smoothedSensorSnapshot(sensors) }
                 if let drives = drives {
                     self.allDrives = drives
                     self.store.seedIfNeeded(from: drives)
@@ -1693,10 +1698,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.tempReading = t
                     let lo = self.fan?.min ?? kFanMinDefault
                     let hi = self.fan?.max ?? kFanMaxDefault
-                    self.tempTargetRPM = t.map { rpmForTemperature($0, settings: self.tempSettings, min: lo, max: hi) } ?? lo
+                    if let t = t {
+                        // 回差 1°C：温度变化不足 1°C 不重算目标
+                        if self.lastTempControlTemp == nil || abs(t - self.lastTempControlTemp!) >= 2.5 {
+                            self.lastTempControlTemp = t
+                            self.tempGoalRPM = rpmForTemperature(t, settings: self.tempSettings, min: lo, max: hi)
+                        }
+                        if let goal = self.tempGoalRPM {
+                            if let prev = self.tempTargetRPM {
+                                // 每秒最多变 60 RPM，避免忽快忽慢
+                                self.tempTargetRPM = prev + max(-60.0, min(60.0, goal - prev))
+                            } else {
+                                self.tempTargetRPM = goal
+                            }
+                        } else {
+                            self.tempTargetRPM = lo
+                        }
+                    } else {
+                        self.tempTargetRPM = lo
+                    }
                 } else {
                     self.tempReading = nil
                     self.tempTargetRPM = nil
+                    self.lastTempControlTemp = nil
+                    self.tempGoalRPM = nil
+                }
+                if ProcessInfo.processInfo.environment["FANGUARD_TEMP_DEBUG"] == "1" {
+                    let line = String(format: "%.2f %.0f %.0f %.0f\n", self.tempReading ?? -1, self.tempGoalRPM ?? -1, self.tempTargetRPM ?? -1, self.fan?.rpm ?? -1)
+                    let u = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/FanGuard-temp-debug.log")
+                    if let h = try? FileHandle(forWritingTo: u) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
+                    else { try? line.write(to: u, atomically: true, encoding: .utf8) }
                 }
                 // 只有"用户明确要手动"或"启动时本来就是手动"才维持手动；
                 // 选择自动时绝不写手动，否则会把自动顶回手动。
@@ -1743,13 +1774,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         tempControlEnabled = true
         UserDefaults.standard.set(true, forKey: "tempControlEnabled")
         userMode = nil
+        lastTempControlTemp = nil
+        tempGoalRPM = nil
+        tempTargetRPM = nil
         refresh()
+    }
+
+    private func smoothedSensorSnapshot(_ raw: SensorSnapshot) -> SensorSnapshot {
+        var out = SensorSnapshot()
+        var alive = Set<String>()
+        for r in raw.readings {
+            alive.insert(r.key)
+            let prev = smoothedReadings[r.key]
+            let v = prev == nil ? r.value : prev! + (r.value - prev!) * 0.10
+            smoothedReadings[r.key] = v
+            out.readings.append(SensorReading(key: r.key, name: r.name, group: r.group, value: v))
+        }
+        let stale = smoothedReadings.keys.filter { !alive.contains($0) }
+        for k in stale { smoothedReadings.removeValue(forKey: k) }
+        out.readings.sort { $0.key < $1.key }
+        return out
     }
 
     private func disableTempControl() {
         if tempControlEnabled {
             tempControlEnabled = false
             UserDefaults.standard.set(false, forKey: "tempControlEnabled")
+            lastTempControlTemp = nil
+            tempGoalRPM = nil
+            tempTargetRPM = nil
         }
     }
 
