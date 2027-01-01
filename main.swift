@@ -878,6 +878,7 @@ final class SettingsWindowController: NSWindowController {
     var onUninstall: (() -> Void)?
     var onTutorial: (() -> Void)?
     var onCheckUpdate: (() -> Void)?
+    var onDustClean: (() -> Void)?
 
     private let loginSwitch = NSSwitch()
     private let driveStack = NSStackView()
@@ -891,10 +892,11 @@ final class SettingsWindowController: NSWindowController {
     private let reportButton = NSButton()
     private let updateButton = NSButton()
     private let autoUpdateSwitch = NSButton(checkboxWithTitle: "启动时自动检查更新", target: nil, action: nil)
+    private let dustButton = NSButton()
 
     init(store: DriveStore) {
         self.store = store
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 840),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 980),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "FanGuard 设置"
         w.isReleasedWhenClosed = false
@@ -1087,6 +1089,21 @@ final class SettingsWindowController: NSWindowController {
         updateButton.action = #selector(checkUpdateTapped)
         root.addArrangedSubview(autoUpdateSwitch)
         root.addArrangedSubview(updateButton)
+
+        let dustTitle = NSTextField(labelWithString: "除尘清洁")
+        dustTitle.font = .boldSystemFont(ofSize: 13)
+        dustButton.title = "除尘清洁（满速 60 秒）…"
+        dustButton.bezelStyle = .rounded
+        dustButton.font = .systemFont(ofSize: 11)
+        dustButton.target = self
+        dustButton.action = #selector(dustButtonTapped)
+        let dustNote = NSTextField(wrappingLabelWithString: "风扇全速运转 60 秒，把风道里的浮尘吹出，结束后自动恢复之前的模式。Mac 风扇是单向电机，不支持倒转。")
+        dustNote.font = .systemFont(ofSize: 11)
+        dustNote.textColor = .secondaryLabelColor
+        dustNote.preferredMaxLayoutWidth = 360
+        root.addArrangedSubview(dustTitle)
+        root.addArrangedSubview(dustButton)
+        root.addArrangedSubview(dustNote)
     }
 
     func present(connected: [DriveInfo]) {
@@ -1179,6 +1196,8 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func checkUpdateTapped() { onCheckUpdate?() }
+
+    @objc private func dustButtonTapped() { onDustClean?() }
 
     @objc private func toggleAutoReport() {
         UserDefaults.standard.set(reportSwitch.state == .on, forKey: "autoReportErrors")
@@ -1544,6 +1563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         settings.onUninstall = { [weak self] in self?.confirmUninstall() }
         settings.onTutorial = { [weak self] in self?.showTutorial() }
         settings.onCheckUpdate = { [weak self] in self?.checkForUpdates(manual: true) }
+        settings.onDustClean = { [weak self] in self?.startDustClean() }
 
         popover = NSPopover()
         popover.behavior = .transient
@@ -1691,6 +1711,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 if let drives = drives {
                     self.allDrives = drives
                     self.store.seedIfNeeded(from: drives)
+                }
+                if let end = self.dustEndDate {
+                    if Date() >= end { self.finishDust() }
+                    else { self.dustController?.update(remaining: end.timeIntervalSinceNow, total: 60) }
                 }
                 // 温控模式：按当前温度与曲线计算目标转速
                 if self.tempControlEnabled {
@@ -2107,6 +2131,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    // MARK: - 除尘清洁（满速）
+
+    private struct DustRestore {
+        let tempControl: Bool
+        let userMode: String?
+        let userRPM: Double
+        let stableMode: String?
+        let target: Double
+    }
+    private var dustRestore: DustRestore?
+    private var dustEndDate: Date?
+    private var dustController: DustWindowController?
+
+    func startDustClean() {
+        if dustEndDate != nil { return }
+        guard helper.installed, helper.running else {
+            NSApp.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = "需要先安装风扇助手"
+            a.informativeText = "除尘清洁需要风扇助手来把风扇调到满速。请先在面板底部安装。"
+            a.runModal()
+            return
+        }
+        guard let f = fan, f.max > 0 else {
+            NSApp.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = "还没读到风扇数据"
+            a.informativeText = "请等一两秒后再试一次。"
+            a.runModal()
+            return
+        }
+        dustRestore = DustRestore(tempControl: tempControlEnabled, userMode: userMode,
+                                  userRPM: userRPM, stableMode: stableMode, target: f.target)
+        tempControlEnabled = false
+        UserDefaults.standard.set(false, forKey: "tempControlEnabled")
+        lastTempControlTemp = nil
+        tempGoalRPM = nil
+        tempTargetRPM = nil
+        userMode = "manual"
+        userRPM = f.max
+        userTime = Date()
+        helper.setManual(f.max)
+        dustEndDate = Date().addingTimeInterval(60)
+        let dc = DustWindowController()
+        dc.onStop = { [weak self] in self?.finishDust() }
+        dustController = dc
+        dc.update(remaining: 60, total: 60)
+        dc.showWindow(nil)
+        dc.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        logLine("开始除尘：满速 \(Int(f.max)) RPM，60 秒")
+    }
+
+    private func finishDust() {
+        guard let r = dustRestore else { dustEndDate = nil; return }
+        dustRestore = nil
+        dustEndDate = nil
+        dustController?.close()
+        dustController = nil
+        if r.tempControl {
+            enableTempControl()
+        } else if r.userMode == "manual" {
+            userMode = "manual"; userRPM = r.userRPM; helper.setManual(r.userRPM)
+        } else if r.userMode == "auto" {
+            userMode = "auto"; helper.setAuto()
+        } else if r.stableMode == "manual" {
+            userMode = "manual"; userRPM = r.target; helper.setManual(r.target)
+        } else {
+            userMode = "auto"; helper.setAuto()
+        }
+        logLine("除尘结束，已恢复之前状态")
+    }
+
+    @objc private func dustCleanFromMenu() { startDustClean() }
+
     @objc private func checkUpdatesFromMenu() { checkForUpdates(manual: true) }
     @objc private func openSettingsFromMenu() { settings.present(connected: allDrives) }
     @objc private func quitFromMenu() { helper.setAuto(); NSApp.terminate(nil) }
@@ -2119,6 +2218,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         menu.addItem(NSMenuItem.separator())
         let s = menu.addItem(withTitle: "设置…", action: #selector(openSettingsFromMenu), keyEquivalent: "")
         s.target = self
+        let d = menu.addItem(withTitle: "除尘清洁（满速 60 秒）…", action: #selector(dustCleanFromMenu), keyEquivalent: "")
+        d.target = self
+        menu.addItem(NSMenuItem.separator())
         let q = menu.addItem(withTitle: "退出 FanGuard", action: #selector(quitFromMenu), keyEquivalent: "")
         q.target = self
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
@@ -2346,6 +2448,48 @@ final class UpdateProgressWindowController: NSWindowController {
 
     func setText(_ s: String) { label.stringValue = s }
 }
+
+
+final class DustWindowController: NSWindowController {
+    private let label = NSTextField(wrappingLabelWithString: "正在除尘：风扇全速运转中…")
+    private let bar = NSProgressIndicator()
+    var onStop: (() -> Void)?
+
+    init() {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 150),
+                         styleMask: [.titled], backing: .buffered, defer: false)
+        w.title = "FanGuard 除尘"
+        w.isReleasedWhenClosed = false
+        w.center()
+        super.init(window: w)
+        guard let content = w.contentView else { return }
+        label.font = .systemFont(ofSize: 13)
+        label.frame = NSRect(x: 20, y: 78, width: 360, height: 46)
+        label.preferredMaxLayoutWidth = 360
+        bar.style = .bar
+        bar.isIndeterminate = false
+        bar.minValue = 0
+        bar.maxValue = 1
+        bar.doubleValue = 0
+        bar.frame = NSRect(x: 20, y: 56, width: 360, height: 16)
+        let stop = NSButton(title: "停止", target: self, action: #selector(stopTapped))
+        stop.bezelStyle = .rounded
+        stop.frame = NSRect(x: 320, y: 14, width: 60, height: 28)
+        content.addSubview(label)
+        content.addSubview(bar)
+        content.addSubview(stop)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(remaining: Double, total: Double) {
+        label.stringValue = String(format: "正在除尘：还剩 %.0f 秒。\n风扇全速运转中，结束后自动恢复之前的状态。", ceil(remaining))
+        bar.doubleValue = max(0, min(1, 1 - remaining / total))
+    }
+
+    @objc private func stopTapped() { onStop?() }
+}
+
 
 /// 下载、校验通过后由独立脚本在 App 退出后完成替换；任一步失败都会恢复旧版。
 let fanGuardUpdateHelperScript = #"""
